@@ -9,8 +9,7 @@
     unused_qualifications,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::significant_drop_tightening
+    clippy::cast_sign_loss
 )]
 //! What this crate costs over the `pulsar` client it wraps, and what the runtime costs on top.
 //!
