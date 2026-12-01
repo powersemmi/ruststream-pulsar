@@ -6,7 +6,8 @@
     unused_qualifications,
     unreachable_pub,
     clippy::must_use_candidate,
-    clippy::needless_pass_by_value
+    clippy::needless_pass_by_value,
+    clippy::significant_drop_tightening
 )]
 //! Consuming in batches of 64: the subscription assembles the batch on the client out of the
 //! deliveries the client hands over one at a time, the handler takes a slice, and the runtime
