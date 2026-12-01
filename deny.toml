@@ -15,6 +15,8 @@ ignore = [
     { id = "RUSTSEC-2026-0391", reason = "affects only the with_context stream constructors" },
     { id = "RUSTSEC-2026-0398", reason = "affects only the seekable feature, not enabled" },
     { id = "RUSTSEC-2026-0403", reason = "decode_all and the bulk API are not affected" },
+    # The pulsar client exposes chrono types in its API; no maintained release of chrono exists.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; pulled in by the pulsar client" },
 ]
 
 [licenses]
