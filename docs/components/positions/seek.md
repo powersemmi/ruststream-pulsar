@@ -15,6 +15,8 @@ A handler moves its whole subscription through the [`SeekHandle`](api:ruststream
 Its `seek(position)` takes a [`PulsarPosition`](./index.md), and the next delivery comes from there.
 The seek moves the subscription, not one consumer: every topic and every partition it reads, and every consumer that shares it.
 Deliveries already queued when the seek lands are dropped, so the handler never sees them.
+While a seek is under way the subscription hands nothing out, and a seek that returns an error drops nothing.
+The error can come after the server has moved the cursor: what was queued is still handed out, the replay follows, and a handler can see a message twice.
 A batch still being assembled is the exception: it closes with the deliveries it had taken.
 A seeker is a value, so a handler can keep it and move the subscription later from elsewhere, as the [PulsarPosition](./index.md) example does.
 A seek after the service shut down returns [`PulsarError::NotConnected`](api:ruststream_pulsar::PulsarError::NotConnected).

@@ -1,15 +1,24 @@
 //! A wire proxy in front of the stand, for the failures a healthy standalone broker does not
 //! produce on demand.
 //!
-//! The broker takes every well-formed subscribe, so the proxy edits the command on its way
-//! there: a subscribe to a name that is no topic is refused for good. Towards the client it
-//! breaks a delivery the client then fails to read.
+//! The broker takes every well-formed seek and subscribe, so the proxy edits the command on its
+//! way there: a seek under a consumer id the broker knows nothing of is refused with the cursor
+//! where it was, and a subscribe to a name that is no topic is refused for good. Towards
+//! the client it breaks a delivery the client then fails to read.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+/// `BaseCommand { type: SEEK, seek: .. }`, as the client encodes its first bytes.
+const SEEK: [u8; 4] = [0x08, 0x1c, 0xe2, 0x01];
+
+/// The first byte of the seek's consumer id: after the command's tag and length, and the id's tag.
+const CONSUMER_ID: usize = 6;
 
 /// `BaseCommand { type: SUBSCRIBE, subscribe: .. }`.
 const SUBSCRIBE: [u8; 3] = [0x08, 0x04, 0x22];
@@ -22,7 +31,13 @@ const MAGIC: [u8; 2] = [0x0e, 0x01];
 
 #[derive(Default)]
 struct Faults {
+    seek: AtomicBool,
+    /// How long the next seek is held on its way to the broker, in milliseconds.
+    stall: AtomicU64,
+    /// Subscribes of consumers the proxy has not seen.
+    new_consumers: AtomicBool,
     every_subscribe: AtomicBool,
+    seen: Mutex<HashSet<u64>>,
     clients: Mutex<Vec<TcpStream>>,
 }
 
@@ -82,6 +97,22 @@ impl FaultProxy {
         &self.url
     }
 
+    /// The next seek that goes through is refused.
+    pub(crate) fn refuse_the_next_seek(&self) {
+        self.faults.seek.store(true, Ordering::SeqCst);
+    }
+
+    /// The next seek reaches the broker this much later.
+    pub(crate) fn stall_the_next_seek(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).expect("a short delay");
+        self.faults.stall.store(millis, Ordering::SeqCst);
+    }
+
+    /// Every consumer opened from now on is refused; the ones that exist may subscribe again.
+    pub(crate) fn refuse_new_consumers(&self) {
+        self.faults.new_consumers.store(true, Ordering::SeqCst);
+    }
+
     /// Cuts every connection, and refuses every subscribe after it: the client gives up.
     pub(crate) fn lose_the_consumers(&self) {
         self.faults.every_subscribe.store(true, Ordering::SeqCst);
@@ -94,8 +125,21 @@ impl FaultProxy {
 impl Faults {
     /// Edits one command of the client.
     fn request(&self, frame: &mut [u8]) {
-        if frame[4..].starts_with(&SUBSCRIBE) && self.every_subscribe.load(Ordering::SeqCst) {
-            refuse_topic(frame);
+        let command = &frame[4..];
+        if command.starts_with(&SEEK) {
+            thread::sleep(Duration::from_millis(self.stall.swap(0, Ordering::SeqCst)));
+            if self.seek.swap(false, Ordering::SeqCst) {
+                // Keeps the varint's continuation bit, so the length stays.
+                frame[4 + CONSUMER_ID] ^= 0x40;
+            }
+        } else if command.starts_with(&SUBSCRIBE) {
+            let consumer = consumer_of(&command[SUBSCRIBE.len()..]);
+            let new = self.seen.lock().expect("not poisoned").insert(consumer);
+            if self.every_subscribe.load(Ordering::SeqCst)
+                || new && self.new_consumers.load(Ordering::SeqCst)
+            {
+                refuse_topic(frame);
+            }
         }
     }
 }
@@ -106,6 +150,36 @@ fn refuse_topic(frame: &mut [u8]) {
     if let Some(at) = frame.windows(3).position(|window| window == b"it-") {
         frame[at..at + 3].copy_from_slice(b"a/b");
     }
+}
+
+/// Reads a protobuf varint off the front of `bytes`.
+fn varint(bytes: &mut &[u8]) -> u64 {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = bytes.split_first().expect("a whole varint");
+        *bytes = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    value
+}
+
+/// The `consumer_id` (field 4) of a `CommandSubscribe`, `body` starting at its length.
+fn consumer_of(mut body: &[u8]) -> u64 {
+    varint(&mut body);
+    while !body.is_empty() {
+        let tag = varint(&mut body);
+        let value = varint(&mut body);
+        if tag >> 3 == 4 {
+            return value;
+        }
+        if tag & 7 == 2 {
+            body = &body[usize::try_from(value).expect("a length")..];
+        }
+    }
+    panic!("a subscribe without a consumer id");
 }
 
 /// Turns the property [`UNREADABLE`] of a delivery into a compression type no client knows, and
