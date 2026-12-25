@@ -76,6 +76,8 @@ In the manual form the handler names `PulsarContext` as its context and reads th
 
 A seek moves the whole subscription: every consumer of it, every topic it reads and every partition.
 Deliveries already queued for the subscription are discarded, and the log is read from the new place.
+While the seek is under way the subscription hands nothing out, and a seek that returns an error discards nothing.
+The error can come after the server has moved the cursor: what was queued is still handed out, the replay follows, and a handler can see a message twice.
 
 Two other seeks come up often:
 
