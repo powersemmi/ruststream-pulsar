@@ -35,7 +35,7 @@ const OVERFLOW: usize = 2000;
 /// Well inside the client's receive queue.
 const FITS: usize = 200;
 
-async fn publish_numbered(
+pub(crate) async fn publish_numbered(
     broker: &ConnectedPulsarBroker,
     topic: &str,
     range: std::ops::Range<usize>,
@@ -56,7 +56,7 @@ async fn publish_numbered(
         .await;
 }
 
-async fn next(
+pub(crate) async fn next(
     stream: &mut (impl Stream<Item = Result<PulsarMessage, PulsarError>> + Unpin),
 ) -> PulsarMessage {
     timeout(RECV_TIMEOUT, stream.next())
@@ -69,7 +69,7 @@ async fn next(
 /// How long a subscription stays silent before it counts as drained.
 const QUIET: Duration = Duration::from_secs(5);
 
-fn number(message: &PulsarMessage) -> usize {
+pub(crate) fn number(message: &PulsarMessage) -> usize {
     std::str::from_utf8(message.payload())
         .expect("utf8")
         .parse()
@@ -77,7 +77,7 @@ fn number(message: &PulsarMessage) -> usize {
 }
 
 /// Everything a subscription hands out until it falls silent, acknowledged.
-async fn drain_quiet(
+pub(crate) async fn drain_quiet(
     stream: &mut (impl Stream<Item = Result<PulsarMessage, PulsarError>> + Unpin),
 ) -> Vec<usize> {
     let mut seen = Vec::new();
@@ -90,7 +90,7 @@ async fn drain_quiet(
 }
 
 /// Waits until the broker has handed the consumer everything it is going to: the counter stops.
-async fn dispatch_settles(topic: &str, subscription: &str) -> u64 {
+pub(crate) async fn dispatch_settles(topic: &str, subscription: &str) -> u64 {
     let mut last = 0;
     let mut still = 0;
     timeout(Duration::from_secs(60), async {

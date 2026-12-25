@@ -7,6 +7,7 @@ mod conformance_pulsar;
 mod delayed_retry;
 mod delivery_topic;
 mod descriptor_sources;
+mod drop_live;
 mod harness_manual;
 mod integration_pulsar;
 mod live_subscription_types;

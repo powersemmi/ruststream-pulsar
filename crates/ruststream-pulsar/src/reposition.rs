@@ -173,11 +173,7 @@ impl Link {
 
     /// Closes the consumer for good.
     pub(crate) async fn close(mut self) {
-        if let Some(mut consumer) = self.consumer.take()
-            && let Err(err) = Box::pin(consumer.close()).await
-        {
-            debug!(error = %err, "pulsar consumer close failed");
-        }
+        self.release().await;
     }
 
     /// Moves the subscription. Returns whether its cursor moved, and what the caller is told.
