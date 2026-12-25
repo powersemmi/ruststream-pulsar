@@ -44,7 +44,8 @@ pub enum PulsarError {
         source: Box<dyn StdError + Send + Sync>,
     },
 
-    /// The handle is used before `connect` filled the shared connection, or after `shutdown`.
+    /// The handle is used before `connect` filled the shared connection, or after `shutdown`; or a
+    /// seek is asked of a subscription whose stream has ended or whose subscriber is dropped.
     #[error("pulsar broker is not connected")]
     NotConnected,
 

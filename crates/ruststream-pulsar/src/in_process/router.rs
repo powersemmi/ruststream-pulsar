@@ -67,6 +67,9 @@ pub(crate) struct Delivery {
     pub(crate) seq: usize,
     pub(crate) topic: String,
     pub(crate) redeliveries: u32,
+    /// The count of seeks its consumer had made when it was handed out; a settlement after a
+    /// later seek does nothing, as the live driver sends none.
+    pub(crate) seeks: u32,
 }
 
 /// The subscription a consumer joined: its name, and the rule by which that subscription hands
@@ -122,7 +125,18 @@ struct Consumer {
     /// What this consumer was handed and dropped without settling. A server keeps such a
     /// delivery unacknowledged until the consumer closes, then hands it back to the subscription.
     unacked: Vec<Delivery>,
+    /// How many times this consumer repositioned the subscription.
+    seeks: u32,
     waker: AtomicWaker,
+}
+
+/// What a detached consumer still settles with.
+#[derive(Debug, Clone)]
+struct Departed {
+    membership: Membership,
+    dead_letter: Option<DeadLetterRoute>,
+    route: Route,
+    seeks: u32,
 }
 
 /// One entry of a topic's retained log.
@@ -150,7 +164,7 @@ struct RouterState {
     parked: HashMap<String, Vec<Delivery>>,
     /// The subscription each detached consumer belonged to, so a delivery it handed out and that
     /// is dropped unsettled afterwards still finds its way back.
-    departed: HashMap<ConsumerId, (Membership, Option<DeadLetterRoute>, Route)>,
+    departed: HashMap<ConsumerId, Departed>,
 }
 
 impl RouterState {
@@ -280,6 +294,7 @@ impl RouterState {
             seq,
             topic: topic.to_owned(),
             redeliveries: 0,
+            seeks: 0,
         };
         for (name, sharing, members) in self.subscriptions_over(topic, now) {
             let target = self.choose(&name, sharing, &members, &delivery);
@@ -432,6 +447,7 @@ impl AddressRouter {
             dead_letter,
             queue: VecDeque::new(),
             unacked: Vec::new(),
+            seeks: 0,
             waker: AtomicWaker::new(),
         };
         // What the subscription's earlier consumers left is this one's to take, where it reads the
@@ -504,7 +520,12 @@ impl AddressRouter {
         }
         state.departed.insert(
             id,
-            (consumer.membership, consumer.dead_letter, consumer.route),
+            Departed {
+                membership: consumer.membership,
+                dead_letter: consumer.dead_letter,
+                route: consumer.route,
+                seeks: consumer.seeks,
+            },
         );
     }
 
@@ -519,13 +540,21 @@ impl AddressRouter {
     ) {
         let mut state = self.lock();
         if let Some(consumer) = state.consumers.get_mut(&id) {
-            consumer.unacked.push(delivery);
+            if delivery.seeks == consumer.seeks {
+                consumer.unacked.push(delivery);
+            }
             return;
         }
         // Gone with the broker's shutdown, the whole world is: nothing is left to go back to.
-        let Some((membership, ..)) = state.departed.get(&id).cloned() else {
+        let Some(Departed {
+            membership, seeks, ..
+        }) = state.departed.get(&id).cloned()
+        else {
             return;
         };
+        if delivery.seeks != seeks {
+            return;
+        }
         delivery.redeliveries = delivery.redeliveries.saturating_add(1);
         state.hand_back(&membership, delivery, false, coordinator);
     }
@@ -540,7 +569,10 @@ impl AddressRouter {
         };
         // Register before taking, so a publish landing right after an empty read still wakes us.
         consumer.waker.register(cx.waker());
-        let next = consumer.queue.pop_front();
+        let next = consumer.queue.pop_front().map(|delivery| Delivery {
+            seeks: consumer.seeks,
+            ..delivery
+        });
         drop(state);
         next.map_or(Poll::Pending, |delivery| Poll::Ready(Some(delivery)))
     }
@@ -572,14 +604,23 @@ impl AddressRouter {
         coordinator: Option<&Coordinator>,
     ) -> Option<bool> {
         let mut state = self.lock();
-        let (membership, dead_letter, route) = match state.consumers.get(&id) {
-            Some(consumer) => (
-                consumer.membership.clone(),
-                consumer.dead_letter.clone(),
-                consumer.route.clone(),
-            ),
+        let Departed {
+            membership,
+            dead_letter,
+            route,
+            seeks,
+        } = match state.consumers.get(&id) {
+            Some(consumer) => Departed {
+                membership: consumer.membership.clone(),
+                dead_letter: consumer.dead_letter.clone(),
+                route: consumer.route.clone(),
+                seeks: consumer.seeks,
+            },
             None => state.departed.get(&id).cloned()?,
         };
+        if delivery.seeks != seeks {
+            return Some(false);
+        }
         delivery.redeliveries = delivery.redeliveries.saturating_add(1);
         if let Some(policy) = dead_letter
             && delivery.redeliveries >= policy.max_deliveries
@@ -689,6 +730,7 @@ impl AddressRouter {
                         // A replay is a fresh delivery of the log entry, which is how a server
                         // counts one after a seek.
                         redeliveries: 0,
+                        seeks: 0,
                     },
                 )
             }));
@@ -713,7 +755,18 @@ impl AddressRouter {
                     .queue
                     .retain(|delivery| !topics.contains(&delivery.topic));
                 discarded += before - consumer.queue.len();
+                // Held unsettled, it would come again once the consumer closes; the replay
+                // already brings it.
+                consumer
+                    .unacked
+                    .retain(|delivery| !topics.contains(&delivery.topic));
             }
+        }
+        if let Some(parked) = state.parked.get_mut(&subscription.name) {
+            parked.retain(|delivery| !topics.contains(&delivery.topic));
+        }
+        if let Some(consumer) = state.consumers.get_mut(&id) {
+            consumer.seeks = consumer.seeks.wrapping_add(1);
         }
         let mut replayed = 0;
         for (_, delivery) in merged {
