@@ -275,11 +275,15 @@ impl PulsarSubscriber {
 /// [`Seekable::seeker`](ruststream::Seekable::seeker).
 ///
 /// A seek covers every topic (and partition) of the subscription's consumer, and the broker
-/// redelivers from the new position; per-message acknowledgement state needs no reset. While a
-/// seek is under way the subscription hands nothing out: a seek that succeeds discards what was
+/// redelivers from the new position. While a seek is under way the subscription hands nothing out: a seek that succeeds discards what was
 /// queued, and one that returns an error discards nothing. The error can come after the server has
 /// moved the cursor: what was queued is still handed out, the replay follows, and a handler can
 /// see a message twice.
+///
+/// A delivery read before a successful seek is no longer settled: its acknowledgement, negative
+/// acknowledgement or delayed retry answers `Ok` and sends nothing, so a handler that seeks to
+/// before its own message is given it again. Another consumer of a shared subscription, in
+/// another process or through another subscriber, acknowledges what it holds as usual.
 ///
 /// One type serves both transports, so a service that repositions itself reads the same
 /// [`SeekHandle`](crate::SeekHandle) key whether it runs against a server or in process under
@@ -426,6 +430,9 @@ async fn drive(
     // Everything the stream is owed goes through this slot, errors and the notice that it ended
     // included, so no wait for room in the channel ever holds up a command.
     let mut pending: Option<Pending> = None;
+    // The generation deliveries are read under, moved on by each seek that succeeds. The driver
+    // is the only writer of the shared word, so it keeps its own copy.
+    let mut current = 0;
     loop {
         if let Some(next) = pending.take() {
             // The channel is full or about to be; keep serving commands while the item waits, so
@@ -435,7 +442,8 @@ async fn drive(
                 cmd = settle_rx.recv() => {
                     let moved = match cmd {
                         Some(cmd) => {
-                            apply(&mut consumer, &client, &core, &generation, cmd).await
+                            apply(&mut consumer, &client, &core, &generation, &mut current, cmd)
+                                .await
                         }
                         None => false,
                     };
@@ -456,19 +464,23 @@ async fn drive(
                 },
             }
         } else {
-            let current = generation.current();
             tokio::select! {
                 biased;
                 cmd = settle_rx.recv() => {
                     if let Some(cmd) = cmd {
-                        apply(&mut consumer, &client, &core, &generation, cmd).await;
+                        apply(&mut consumer, &client, &core, &generation, &mut current, cmd).await;
                     }
                 }
                 () = out.closed() => break, // subscriber dropped
                 next = consumer.next() => {
                     let (item, last) = match next {
                         Some(Ok(message)) => (
-                            Ok(PulsarMessage::new(&message, settle_tx.clone(), ack_timeout)),
+                            Ok(PulsarMessage::new(
+                                &message,
+                                settle_tx.clone(),
+                                current,
+                                ack_timeout,
+                            )),
                             false,
                         ),
                         // Single-topic consumers surface transient errors here while the client
@@ -491,7 +503,15 @@ async fn drive(
     drop(out);
     drop(settle_tx);
     while let Some(cmd) = settle_rx.recv().await {
-        apply(&mut consumer, &client, &core, &generation, cmd).await;
+        apply(
+            &mut consumer,
+            &client,
+            &core,
+            &generation,
+            &mut current,
+            cmd,
+        )
+        .await;
     }
     if let Err(err) = Box::pin(consumer.close()).await {
         tracing::debug!(topic = %topic, error = %err, "pulsar consumer close failed");
@@ -515,15 +535,23 @@ fn receive_error(topic: &str, source: Box<dyn Error + Send + Sync>) -> PulsarErr
 }
 
 /// Serves one command; `true` when a seek moved the subscription.
+///
+/// A settlement of a delivery read before the last such seek is answered without being sent: the
+/// seek said which messages come again, and an acknowledgement or a redelivery request for one of
+/// them would take it out of the replay or bring it a second time.
 async fn apply(
     consumer: &mut Consumer<Vec<u8>, TokioExecutor>,
     client: &Pulsar<TokioExecutor>,
     core: &Core,
     generation: &Generation,
+    current: &mut u64,
     cmd: DriverCmd,
 ) -> bool {
     match cmd {
         DriverCmd::NackAfter(cmd) => wait_then_nack(cmd),
+        DriverCmd::Settle(cmd) if cmd.generation != *current => {
+            let _ = cmd.done.send(Ok(()));
+        }
         DriverCmd::Settle(cmd) => {
             let result = match cmd.kind {
                 SettleKind::Ack => consumer.ack_with_id(&cmd.topic, cmd.id).await,
@@ -534,7 +562,11 @@ async fn apply(
                 .send(result.map_err(|e| AckError::Broker(box_err(e))));
         }
         DriverCmd::Seek(seek) => {
-            return apply_seek(consumer, client, core, generation, seek).await;
+            let moved = apply_seek(consumer, client, core, generation, seek).await;
+            if moved {
+                *current = generation.current();
+            }
+            return moved;
         }
     }
     false
@@ -549,13 +581,14 @@ fn wait_then_nack(
         topic,
         id,
         delay,
+        generation,
         back,
     }: NackAfterCmd,
 ) {
     tokio::spawn(async move {
         sleep(delay).await;
         let named = topic.clone();
-        if let Err(err) = send_settle(back, topic, id, SettleKind::Nack).await {
+        if let Err(err) = send_settle(back, topic, id, SettleKind::Nack, generation).await {
             warn!(
                 target: "ruststream_pulsar::subscriber",
                 topic = %named,

@@ -78,6 +78,9 @@ A seek moves the whole subscription: every consumer of it, every topic it reads 
 Deliveries already queued for the subscription are discarded, and the log is read from the new place.
 While the seek is under way the subscription hands nothing out, and a seek that returns an error discards nothing.
 The error can come after the server has moved the cursor: what was queued is still handed out, the replay follows, and a handler can see a message twice.
+A delivery read before a successful seek is no longer settled: its `ack`, `nack` or delayed retry answers `Ok` and sends nothing.
+So a handler that seeks to before its own message is given that message again, and `index` indexes the order it was holding once more.
+Another instance on a shared subscription acknowledges what it holds as usual, and the seek cannot stop it.
 
 Two other seeks come up often:
 
