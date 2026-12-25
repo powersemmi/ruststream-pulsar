@@ -10,6 +10,7 @@
 //! the framework's own [`BufferedSubscriber`]. Nothing at the mount site says so: a service
 //! names a batch size and gets batches.
 
+use std::error::Error;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,29 +363,36 @@ async fn drive(
     // Deliveries carry the generation captured when they were pulled off the consumer:
     // stamping at send time would let a seek's bump - which lands before the seek command is
     // processed - leak onto a delivery positioned before the seek.
-    let mut pending: Option<(u64, PulsarMessage)> = None;
+    // Everything the stream is owed goes through this slot, errors and the notice that it ended
+    // included, so no wait for room in the channel ever holds up a command.
+    let mut pending: Option<Pending> = None;
     loop {
-        if let Some((stamp, msg)) = pending.take() {
-            // A delivery is waiting for channel capacity; keep settling while it waits so an
-            // unpolled stream can never wedge in-flight acks.
+        if let Some(next) = pending.take() {
+            // The channel is full or about to be; keep serving commands while the item waits, so
+            // an unpolled stream can never wedge in-flight acks.
             tokio::select! {
                 biased;
                 cmd = settle_rx.recv() => {
                     match cmd {
                         Some(DriverCmd::Seek(seek)) => {
-                            // The reposition drops the delivery waiting for capacity too.
+                            // The reposition drops the item waiting for capacity too.
                             epoch.fetch_add(1, Ordering::Release);
                             apply_seek(&mut consumer, &client, &core, seek).await;
                         }
                         Some(cmd) => {
                             apply(&mut consumer, &client, &core, cmd).await;
-                            pending = Some((stamp, msg));
+                            pending = Some(next);
                         }
-                        None => pending = Some((stamp, msg)),
+                        None => pending = Some(next),
                     }
                 }
                 permit = out.reserve() => match permit {
-                    Ok(permit) => permit.send((stamp, Ok(msg))),
+                    Ok(permit) => {
+                        permit.send((next.stamp, next.item));
+                        if next.last {
+                            break;
+                        }
+                    }
                     Err(_) => break, // subscriber dropped
                 },
             }
@@ -403,56 +411,52 @@ async fn drive(
                     }
                 }
                 () = out.closed() => break, // subscriber dropped
-                next = consumer.next() => match next {
-                    Some(Ok(message)) => {
-                        pending = Some((
-                            current,
-                            PulsarMessage::new(&message, settle_tx.clone(), ack_timeout),
-                        ));
-                    }
-                    Some(Err(err)) => {
-                        // Single-topic consumers surface transient errors here while the
-                        // client reconnects underneath; forward and keep going.
-                        if out
-                            .send((
-                                current,
-                                Err(PulsarError::Receive {
-                                    topic: topic.clone(),
-                                    source: box_err(err),
-                                }),
-                            ))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    None => {
+                next = consumer.next() => {
+                    let (item, last) = match next {
+                        Some(Ok(message)) => (
+                            Ok(PulsarMessage::new(&message, settle_tx.clone(), ack_timeout)),
+                            false,
+                        ),
+                        // Single-topic consumers surface transient errors here while the client
+                        // reconnects underneath; forward and keep going.
+                        Some(Err(err)) => (Err(receive_error(&topic, box_err(err))), false),
                         // The engine gave up (retries exhausted): the stream is dead for good.
-                        let _ = out
-                            .send((
-                                current,
-                                Err(PulsarError::Receive {
-                                    topic: topic.clone(),
-                                    source: Box::from("the consumer stream ended"),
-                                }),
-                            ))
-                            .await;
-                        break;
-                    }
-                },
+                        None => (
+                            Err(receive_error(&topic, Box::from("the consumer stream ended"))),
+                            true,
+                        ),
+                    };
+                    pending = Some(Pending { stamp: current, item, last });
+                }
             }
         }
     }
 
-    // Outstanding message handles may still settle; serve them until every clone of the
-    // settle sender is gone.
+    // Closing the channel is what ends the stream. Outstanding message handles may still settle;
+    // serve them until every clone of the settle sender is gone.
+    drop(out);
     drop(settle_tx);
     while let Some(cmd) = settle_rx.recv().await {
         apply(&mut consumer, &client, &core, cmd).await;
     }
     if let Err(err) = Box::pin(consumer.close()).await {
         tracing::debug!(topic = %topic, error = %err, "pulsar consumer close failed");
+    }
+}
+
+/// What the driver owes the stream and has not handed over yet.
+struct Pending {
+    /// The delivery generation it was read under.
+    stamp: u64,
+    item: Result<PulsarMessage, PulsarError>,
+    /// Nothing follows it: the client gave the consumer up.
+    last: bool,
+}
+
+fn receive_error(topic: &str, source: Box<dyn Error + Send + Sync>) -> PulsarError {
+    PulsarError::Receive {
+        topic: topic.to_owned(),
+        source,
     }
 }
 

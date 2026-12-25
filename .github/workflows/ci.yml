@@ -400,7 +400,7 @@ jobs:
           RUSTSTREAM_REQUIRE_LIVE: "1"
         run: >-
           cargo test -p ruststream-pulsar --all-features --test suite --
-          integration_pulsar:: conformance_pulsar:: live_subscription_types:: live_topics::
+          integration_pulsar:: conformance_pulsar:: live_subscription_types:: live_topics:: seek_live::
           --test-threads=1
 
       - name: Cleanup

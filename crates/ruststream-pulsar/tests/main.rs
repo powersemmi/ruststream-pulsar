@@ -15,4 +15,5 @@ mod prelude_names;
 mod publish_options;
 mod retry_declaration;
 mod seek_context;
+mod seek_live;
 mod subscription_types;
