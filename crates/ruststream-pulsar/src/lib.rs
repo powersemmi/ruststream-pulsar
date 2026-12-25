@@ -12,6 +12,7 @@ mod message;
 mod pattern;
 pub mod prelude;
 mod publisher;
+mod reposition;
 mod subscriber;
 mod subscription;
 mod topic;

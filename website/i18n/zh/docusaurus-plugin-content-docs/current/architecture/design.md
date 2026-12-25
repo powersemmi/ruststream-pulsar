@@ -40,7 +40,7 @@ export const words = {
 
 已连接的 [Broker](../components/broker/index.md) 持有一个客户端。同一连接上的每个[发布者](../components/publishing/index.md)都共用这个客户端及其生产者。生产者每个主题一个，在第一次向该主题发布时打开。
 
-每个订阅打开一个客户端消费者，由一个属于它自己的任务驱动。客户端通过消费者发出确认，而消费者同一时刻只能由一个所有者使用；投递却要在处理器所在的任何地方结算。因此，消费者归驱动任务所有。驱动任务通过一个容量为 16 的通道把每个投递交出去，再收回投递发给它的确认和定位请求。[`PulsarMessage`](api:ruststream_pulsar::PulsarMessage) 带着通往其驱动任务的回路，[`PulsarSeeker`](../components/positions/seek.md) 也走这条回路。
+每个订阅打开一个客户端消费者，由一个属于它自己的任务驱动。客户端通过消费者发出确认，而消费者同一时刻只能由一个所有者使用；投递却要在处理器所在的任何地方结算。因此，消费者归驱动任务所有。驱动任务通过一个容量为 16 的通道把每个投递交出去，再收回投递发给它的确认和定位请求。[`PulsarMessage`](api:ruststream_pulsar::PulsarMessage) 带着通往其驱动任务的回路，[`PulsarSeeker`](../components/positions/seek.md) 也走这条回路。定位请求由一个只为它而存在的第二个消费者发出，之后负责投递的消费者会关闭并重新打开。
 
 客户端一次交出一条消息。[批处理器](../components/subscriptions/batches.md)收到的批由运行时在服务中组装，[工作分区](lanes.md)一页用图说明了这一点。
 

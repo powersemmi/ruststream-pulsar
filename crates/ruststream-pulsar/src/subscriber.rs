@@ -17,12 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::Stream;
 use futures::task::AtomicWaker;
-use futures::{Stream, StreamExt};
 
-use pulsar::consumer::{Consumer, DeadLetterPolicy};
 use pulsar::proto::MessageIdData;
-use pulsar::{Pulsar, SubType, TokioExecutor};
+use pulsar::{Pulsar, TokioExecutor};
 use ruststream::{
     AckError, BatchStream, BatchSubscriber, BufferedSubscriber, Seekable, Subscriber,
 };
@@ -38,8 +37,8 @@ use crate::message::{
     DriverCmd, NackAfterCmd, PulsarMessage, PulsarPosition, SeekCmd, SettleKind, SettleSender,
     send_settle,
 };
-use crate::pattern::TopicPattern;
-use crate::subscription::{PulsarSubscription, SubscriptionType, Topics};
+use crate::reposition::{self, Link};
+use crate::subscription::PulsarSubscription;
 
 /// How many undelivered messages may sit between the driver and the consumer. Real prefetch is
 /// the client's own flow control (`batch_size` permits); this only decouples the two loops.
@@ -186,58 +185,22 @@ impl PulsarSubscriber {
     ) -> Result<Self, PulsarError> {
         let display = descriptor.display_topic();
         let batch_wait = descriptor.batch_wait;
-        let mut builder = client
-            .consumer()
-            .with_subscription(&descriptor.subscription)
-            .with_subscription_type(match descriptor.sub_type {
-                SubscriptionType::Exclusive => SubType::Exclusive,
-                SubscriptionType::Shared => SubType::Shared,
-                SubscriptionType::Failover => SubType::Failover,
-                SubscriptionType::KeyShared => SubType::KeyShared,
-            });
-        match &descriptor.topics {
-            Topics::List(topics) => {
-                builder = builder.with_topics(topics);
-            }
-            Topics::Pattern(pattern) => {
-                let pattern = TopicPattern::parse(pattern)?;
-                builder = builder
-                    .with_lookup_namespace(pattern.lookup_namespace())
-                    .with_topic_regex(pattern.regex().clone());
-            }
-        }
-        if let Some(dead_letter) = descriptor.dead_letter_policy()? {
-            // The client delivers while the redelivery count is below the limit, so the limit is
-            // the number of deliveries the registration asked for.
-            builder = builder.with_dead_letter_policy(DeadLetterPolicy {
-                max_redeliver_count: usize::try_from(dead_letter.max_deliveries)
-                    .unwrap_or(usize::MAX),
-                dead_letter_topic: dead_letter.topic,
-            });
-        }
-        if descriptor.ack_timeout.is_some() {
-            builder = builder.with_unacked_message_resend_delay(descriptor.ack_timeout);
-        }
-
-        let consumer: Consumer<Vec<u8>, TokioExecutor> =
-            builder.build().await.map_err(|e| PulsarError::Subscribe {
-                topic: display.clone(),
-                source: box_err(e),
-            })?;
+        let ack_timeout = descriptor.ack_timeout;
+        let consumer = reposition::open(client, &descriptor).await?;
+        let link = Link::new(client.clone(), descriptor, Arc::clone(core), consumer);
 
         let (out_tx, out_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (settle_tx, settle_rx) = mpsc::unbounded_channel();
         let generation = Arc::new(Generation::default());
         core.runtime.spawn(drive(
-            consumer,
-            client.clone(),
+            link,
             Arc::clone(core),
             out_tx,
             settle_tx.clone(),
             settle_rx,
             display.clone(),
             Arc::clone(&generation),
-            descriptor.ack_timeout,
+            ack_timeout,
         ));
 
         Ok(Self::batching(
@@ -275,15 +238,25 @@ impl PulsarSubscriber {
 /// [`Seekable::seeker`](ruststream::Seekable::seeker).
 ///
 /// A seek covers every topic (and partition) of the subscription's consumer, and the broker
-/// redelivers from the new position. While a seek is under way the subscription hands nothing out: a seek that succeeds discards what was
-/// queued, and one that returns an error discards nothing. The error can come after the server has
-/// moved the cursor: what was queued is still handed out, the replay follows, and a handler can
-/// see a message twice.
+/// redelivers from the new position. While a seek is under way the subscription hands nothing
+/// out: a seek that succeeds discards what was queued, and one that returns an error discards
+/// nothing. The error can come after the server has moved the cursor: what was queued is still
+/// handed out, the replay follows, and a handler can see a message twice.
+///
+/// A seek attaches a second consumer to the subscription for as long as it takes, so a limit the
+/// server puts on consumers per subscription has to leave room for one. The delivering consumer is
+/// closed and opened anew by every seek that succeeds. On an
+/// [`Exclusive`](crate::SubscriptionType::Exclusive) subscription it is also closed before the seek
+/// is sent: a seek refused then brings back from the server what was not acknowledged, and a
+/// handler can see a message twice. On every other type a seek refused closes nothing.
 ///
 /// A delivery read before a successful seek is no longer settled: its acknowledgement, negative
 /// acknowledgement or delayed retry answers `Ok` and sends nothing, so a handler that seeks to
 /// before its own message is given it again. Another consumer of a shared subscription, in
 /// another process or through another subscriber, acknowledges what it holds as usual.
+///
+/// Once the subscription's stream has ended or its subscriber is dropped, a seek returns
+/// [`PulsarError::NotConnected`] and moves nothing.
 ///
 /// One type serves both transports, so a service that repositions itself reads the same
 /// [`SeekHandle`](crate::SeekHandle) key whether it runs against a server or in process under
@@ -414,8 +387,7 @@ impl BatchSubscriber for PulsarSubscriber {
 
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut consumer: Consumer<Vec<u8>, TokioExecutor>,
-    client: Pulsar<TokioExecutor>,
+    mut link: Link,
     // Read only by a seek, which must not reposition a subscription whose broker shut down.
     core: Arc<Core>,
     out: mpsc::Sender<(u64, Result<PulsarMessage, PulsarError>)>,
@@ -429,7 +401,7 @@ async fn drive(
 ) {
     // Everything the stream is owed goes through this slot, errors and the notice that it ended
     // included, so no wait for room in the channel ever holds up a command.
-    let mut pending: Option<Pending> = None;
+    let mut pending: Option<Owed> = None;
     // The generation deliveries are read under, moved on by each seek that succeeds. The driver
     // is the only writer of the shared word, so it keeps its own copy.
     let mut current = 0;
@@ -442,8 +414,8 @@ async fn drive(
                 cmd = settle_rx.recv() => {
                     let moved = match cmd {
                         Some(cmd) => {
-                            apply(&mut consumer, &client, &core, &generation, &mut current, cmd)
-                                .await
+                            let read = !out.is_closed();
+                            apply(&mut link, &core, &generation, &mut current, read, cmd).await
                         }
                         None => false,
                     };
@@ -468,11 +440,12 @@ async fn drive(
                 biased;
                 cmd = settle_rx.recv() => {
                     if let Some(cmd) = cmd {
-                        apply(&mut consumer, &client, &core, &generation, &mut current, cmd).await;
+                        let read = !out.is_closed();
+                        apply(&mut link, &core, &generation, &mut current, read, cmd).await;
                     }
                 }
                 () = out.closed() => break, // subscriber dropped
-                next = consumer.next() => {
+                next = link.next() => {
                     let (item, last) = match next {
                         Some(Ok(message)) => (
                             Ok(PulsarMessage::new(
@@ -492,7 +465,7 @@ async fn drive(
                             true,
                         ),
                     };
-                    pending = Some(Pending { stamp: current, item, last });
+                    pending = Some(Owed { stamp: current, item, last });
                 }
             }
         }
@@ -503,23 +476,13 @@ async fn drive(
     drop(out);
     drop(settle_tx);
     while let Some(cmd) = settle_rx.recv().await {
-        apply(
-            &mut consumer,
-            &client,
-            &core,
-            &generation,
-            &mut current,
-            cmd,
-        )
-        .await;
+        apply(&mut link, &core, &generation, &mut current, false, cmd).await;
     }
-    if let Err(err) = Box::pin(consumer.close()).await {
-        tracing::debug!(topic = %topic, error = %err, "pulsar consumer close failed");
-    }
+    link.close().await;
 }
 
 /// What the driver owes the stream and has not handed over yet.
-struct Pending {
+struct Owed {
     /// The delivery generation it was read under.
     stamp: u64,
     item: Result<PulsarMessage, PulsarError>,
@@ -539,12 +502,15 @@ fn receive_error(topic: &str, source: Box<dyn Error + Send + Sync>) -> PulsarErr
 /// A settlement of a delivery read before the last such seek is answered without being sent: the
 /// seek said which messages come again, and an acknowledgement or a redelivery request for one of
 /// them would take it out of the replay or bring it a second time.
+///
+/// `read` says whether the stream still hands deliveries out. A seek is refused once it does not:
+/// the consumer it would open takes the replay from the subscription and gives it to nobody.
 async fn apply(
-    consumer: &mut Consumer<Vec<u8>, TokioExecutor>,
-    client: &Pulsar<TokioExecutor>,
+    link: &mut Link,
     core: &Core,
     generation: &Generation,
     current: &mut u64,
+    read: bool,
     cmd: DriverCmd,
 ) -> bool {
     match cmd {
@@ -553,16 +519,23 @@ async fn apply(
             let _ = cmd.done.send(Ok(()));
         }
         DriverCmd::Settle(cmd) => {
-            let result = match cmd.kind {
-                SettleKind::Ack => consumer.ack_with_id(&cmd.topic, cmd.id).await,
-                SettleKind::Nack => consumer.nack_with_id(&cmd.topic, cmd.id).await,
+            let result = match link.consumer() {
+                Some(consumer) => match cmd.kind {
+                    SettleKind::Ack => consumer.ack_with_id(&cmd.topic, cmd.id).await,
+                    SettleKind::Nack => consumer.nack_with_id(&cmd.topic, cmd.id).await,
+                }
+                .map_err(|e| AckError::Broker(box_err(e))),
+                None => Err(AckError::Broker(Box::from(
+                    "the subscription is being opened again; the server sends the message again",
+                ))),
             };
-            let _ = cmd
-                .done
-                .send(result.map_err(|e| AckError::Broker(box_err(e))));
+            let _ = cmd.done.send(result);
+        }
+        DriverCmd::Seek(seek) if !read => {
+            let _ = seek.done.send(Err(PulsarError::NotConnected));
         }
         DriverCmd::Seek(seek) => {
-            let moved = apply_seek(consumer, client, core, generation, seek).await;
+            let moved = apply_seek(link, core, generation, seek).await;
             if moved {
                 *current = generation.current();
             }
@@ -617,12 +590,11 @@ fn end_of_log(mark: u64) -> MessageIdData {
     }
 }
 
-/// Repositions the consumer, or refuses once the broker shut down: the consumer outlives the
+/// Repositions the subscription, or refuses once the broker shut down: the consumer outlives the
 /// shutdown while its subscriber is held, and a reposition through a handle that outlived the
 /// connection must report the dead connection rather than succeed.
 async fn apply_seek(
-    consumer: &mut Consumer<Vec<u8>, TokioExecutor>,
-    client: &Pulsar<TokioExecutor>,
+    link: &mut Link,
     core: &Core,
     generation: &Generation,
     SeekCmd { position, done }: SeekCmd,
@@ -638,18 +610,7 @@ async fn apply_seek(
         PulsarPosition::MessageId(id) => (Some(id), None),
         PulsarPosition::Timestamp(millis) => (None, Some(millis)),
     };
-    // A multi-topic consumer (a topic list or a pattern) seeks per topic and rejects an
-    // unnamed set, so the subscription's own topics are always spelled out; the single-topic
-    // consumer ignores the list.
-    let topics = consumer.topics();
-    let result =
-        Box::pin(consumer.seek(Some(topics.clone()), message_id, timestamp, client.clone()))
-            .await
-            .map_err(|e| PulsarError::Receive {
-                topic: topics.join(","),
-                source: box_err(e),
-            });
-    let moved = result.is_ok();
+    let (moved, result) = Box::pin(link.seek(message_id, timestamp)).await;
     // Closed before the answer: the caller reads the stream of the new generation.
     window.moved = moved;
     drop(window);

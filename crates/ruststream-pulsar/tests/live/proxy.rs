@@ -12,13 +12,19 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `BaseCommand { type: SEEK, seek: .. }`, as the client encodes its first bytes.
 const SEEK: [u8; 4] = [0x08, 0x1c, 0xe2, 0x01];
 
 /// The first byte of the seek's consumer id: after the command's tag and length, and the id's tag.
 const CONSUMER_ID: usize = 6;
+
+/// `BaseCommand { type: ACK, ack: .. }`.
+const ACK: [u8; 3] = [0x08, 0x0a, 0x52];
+
+/// `BaseCommand { type: SUCCESS, success: .. }`, the broker's answer to a seek.
+const SUCCESS: [u8; 3] = [0x08, 0x0d, 0x6a];
 
 /// `BaseCommand { type: SUBSCRIBE, subscribe: .. }`.
 const SUBSCRIBE: [u8; 3] = [0x08, 0x04, 0x22];
@@ -34,11 +40,30 @@ struct Faults {
     seek: AtomicBool,
     /// How long the next seek is held on its way to the broker, in milliseconds.
     stall: AtomicU64,
+    /// How long the next acknowledgement, and all behind it on its connection, is held.
+    stall_ack: AtomicU64,
     /// Subscribes of consumers the proxy has not seen.
     new_consumers: AtomicBool,
+    /// The same, from the next seek on.
+    new_consumers_after_seek: AtomicBool,
     every_subscribe: AtomicBool,
+    /// How long the answer to the next subscribe of a consumer the proxy has not seen is held, in
+    /// milliseconds.
+    stall_subscribe: AtomicU64,
+    /// The same, from the next seek on.
+    stall_subscribe_after_seek: AtomicU64,
+    /// Takes new connections and answers nothing on them.
+    mute: AtomicBool,
     seen: Mutex<HashSet<u64>>,
+    /// How many subscribes the proxy has had the broker refuse.
+    refused: AtomicU64,
+    /// Connections a client holds open.
+    open: AtomicU64,
     clients: Mutex<Vec<TcpStream>>,
+    /// When the broker's answer to a seek went to the client.
+    seek_answered: Mutex<Option<Instant>>,
+    /// When a held acknowledgement went on to the broker.
+    ack_released: Mutex<Option<Instant>>,
 }
 
 pub(crate) struct FaultProxy {
@@ -66,6 +91,11 @@ impl FaultProxy {
         };
         thread::spawn(move || {
             for client in listener.incoming().flatten() {
+                if faults.mute.load(Ordering::SeqCst) {
+                    // Kept, so the connection stays open.
+                    faults.clients.lock().expect("not poisoned").push(client);
+                    continue;
+                }
                 let server = TcpStream::connect(&stand).expect("the stand answers");
                 let (up, down) = (
                     client.try_clone().expect("clones"),
@@ -77,12 +107,38 @@ impl FaultProxy {
                     .expect("not poisoned")
                     .push(client.try_clone().expect("clones"));
                 let requests = Arc::clone(&faults);
+                // Set while this connection owes the client the answer to its seek.
+                let seeking = Arc::new(AtomicBool::new(false));
+                let asked = Arc::clone(&seeking);
+                // How long the next answer on this connection is held.
+                let answer = Arc::new(AtomicU64::new(0));
+                let late = Arc::clone(&answer);
+                requests.open.fetch_add(1, Ordering::SeqCst);
                 thread::spawn(move || {
-                    forward(up, down, |frame| requests.request(frame));
+                    forward(up, down, |frame| {
+                        if frame[4..].starts_with(&SEEK) {
+                            asked.store(true, Ordering::SeqCst);
+                        }
+                        if requests.request(frame, &late) {
+                            *requests.ack_released.lock().expect("not poisoned") =
+                                Some(Instant::now());
+                        }
+                    });
+                    requests.open.fetch_sub(1, Ordering::SeqCst);
                 });
+                let answers = Arc::clone(&faults);
                 let (stand, own) = (stand.clone(), own.clone());
                 thread::spawn(move || {
                     forward(server, client, |frame| {
+                        if frame[4..].starts_with(&SUCCESS) {
+                            let stall = answer.swap(0, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(stall));
+                        }
+                        if frame[4..].starts_with(&SUCCESS) && seeking.swap(false, Ordering::SeqCst)
+                        {
+                            *answers.seek_answered.lock().expect("not poisoned") =
+                                Some(Instant::now());
+                        }
                         replace(frame, stand.as_bytes(), own.as_bytes());
                         break_marked(frame);
                     });
@@ -108,9 +164,63 @@ impl FaultProxy {
         self.faults.stall.store(millis, Ordering::SeqCst);
     }
 
-    /// Every consumer opened from now on is refused; the ones that exist may subscribe again.
-    pub(crate) fn refuse_new_consumers(&self) {
-        self.faults.new_consumers.store(true, Ordering::SeqCst);
+    /// The next new consumer hears this much later that the broker attached it.
+    pub(crate) fn stall_the_next_new_consumer(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).expect("a short delay");
+        self.faults.stall_subscribe.store(millis, Ordering::SeqCst);
+    }
+
+    /// The same for the first new consumer after the next seek.
+    pub(crate) fn stall_the_new_consumer_after_the_next_seek(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).expect("a short delay");
+        self.faults
+            .stall_subscribe_after_seek
+            .store(millis, Ordering::SeqCst);
+    }
+
+    /// Whether the seek to stall has arrived and is being held.
+    pub(crate) fn holds_the_seek(&self) -> bool {
+        self.faults.stall.load(Ordering::SeqCst) == 0
+    }
+
+    /// The next acknowledgement reaches the broker this much later.
+    pub(crate) fn stall_the_next_ack(&self, delay: Duration) {
+        let millis = u64::try_from(delay.as_millis()).expect("a short delay");
+        self.faults.stall_ack.store(millis, Ordering::SeqCst);
+    }
+
+    pub(crate) fn open_connections(&self) -> u64 {
+        self.faults.open.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn refused_subscribes(&self) -> u64 {
+        self.faults.refused.load(Ordering::SeqCst)
+    }
+
+    /// When the broker answered the last seek, and when the held acknowledgement left for it.
+    pub(crate) fn seek_and_held_ack_times(&self) -> (Option<Instant>, Option<Instant>) {
+        (
+            *self.faults.seek_answered.lock().expect("not poisoned"),
+            *self.faults.ack_released.lock().expect("not poisoned"),
+        )
+    }
+
+    /// Every consumer opened after the next seek is refused; the ones that exist may subscribe
+    /// again.
+    pub(crate) fn refuse_new_consumers_after_the_next_seek(&self) {
+        self.faults
+            .new_consumers_after_seek
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// From here on a new connection is accepted and never answered; the open ones go on.
+    pub(crate) fn mute_new_connections(&self) {
+        self.faults.mute.store(true, Ordering::SeqCst);
+    }
+
+    /// Takes subscribes again after [`lose_the_consumers`](Self::lose_the_consumers).
+    pub(crate) fn serve_again(&self) {
+        self.faults.every_subscribe.store(false, Ordering::SeqCst);
     }
 
     /// Cuts every connection, and refuses every subscribe after it: the client gives up.
@@ -123,10 +233,22 @@ impl FaultProxy {
 }
 
 impl Faults {
-    /// Edits one command of the client.
-    fn request(&self, frame: &mut [u8]) {
+    /// Edits one command of the client; `true` when it was an acknowledgement held back. `answer`
+    /// is how long the broker's next answer on the connection is held.
+    fn request(&self, frame: &mut [u8], answer: &AtomicU64) -> bool {
         let command = &frame[4..];
-        if command.starts_with(&SEEK) {
+        if command.starts_with(&ACK) {
+            let stall = self.stall_ack.swap(0, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(stall));
+            return stall > 0;
+        } else if command.starts_with(&SEEK) {
+            if self.new_consumers_after_seek.swap(false, Ordering::SeqCst) {
+                self.new_consumers.store(true, Ordering::SeqCst);
+            }
+            let next = self.stall_subscribe_after_seek.swap(0, Ordering::SeqCst);
+            if next > 0 {
+                self.stall_subscribe.store(next, Ordering::SeqCst);
+            }
             thread::sleep(Duration::from_millis(self.stall.swap(0, Ordering::SeqCst)));
             if self.seek.swap(false, Ordering::SeqCst) {
                 // Keeps the varint's continuation bit, so the length stays.
@@ -139,8 +261,14 @@ impl Faults {
                 || new && self.new_consumers.load(Ordering::SeqCst)
             {
                 refuse_topic(frame);
+                self.refused.fetch_add(1, Ordering::SeqCst);
+            }
+            if new {
+                let stall = self.stall_subscribe.swap(0, Ordering::SeqCst);
+                answer.fetch_max(stall, Ordering::SeqCst);
             }
         }
+        false
     }
 }
 
