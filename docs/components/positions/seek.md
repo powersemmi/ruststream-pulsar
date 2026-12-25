@@ -17,6 +17,9 @@ The seek moves the subscription, not one consumer: every topic and every partiti
 Deliveries already queued when the seek lands are dropped, so the handler never sees them.
 While a seek is under way the subscription hands nothing out, and a seek that returns an error drops nothing.
 The error can come after the server has moved the cursor: what was queued is still handed out, the replay follows, and a handler can see a message twice.
+A delivery read before a successful seek is no longer settled: its `ack`, `nack` or delayed retry answers `Ok` and sends nothing.
+So a handler that seeks to before its own message is given it again, whatever it returns.
+Another instance on a shared subscription acknowledges what it holds as usual, and the seek cannot stop it.
 A batch still being assembled is the exception: it closes with the deliveries it had taken.
 A seeker is a value, so a handler can keep it and move the subscription later from elsewhere, as the [PulsarPosition](./index.md) example does.
 A seek after the service shut down returns [`PulsarError::NotConnected`](api:ruststream_pulsar::PulsarError::NotConnected).

@@ -163,6 +163,8 @@ pub(crate) struct SettleCmd {
     pub(crate) topic: String,
     pub(crate) id: MessageIdData,
     pub(crate) kind: SettleKind,
+    /// The seek generation the delivery was read under.
+    pub(crate) generation: u64,
     pub(crate) done: oneshot::Sender<Result<(), AckError>>,
 }
 
@@ -173,6 +175,7 @@ pub(crate) struct NackAfterCmd {
     pub(crate) topic: String,
     pub(crate) id: MessageIdData,
     pub(crate) delay: Duration,
+    pub(crate) generation: u64,
     /// The delivery's own channel back to the driver. The wait holds it, so the driver keeps
     /// serving settlements until the negative acknowledgement has gone out.
     pub(crate) back: SettleSender,
@@ -194,15 +197,16 @@ pub(crate) type SettleSender = mpsc::UnboundedSender<DriverCmd>;
 /// Without the feature there is one variant, so the type is the driver channel itself.
 #[derive(Debug)]
 enum SettleRoute {
-    Driver(SettleSender),
+    /// The driver, and the seek generation the delivery was read under.
+    Driver(SettleSender, u64),
     #[cfg(feature = "testing")]
     InProcess(Box<Settlement>),
 }
 
 // The zero-cost promise of the in-process mode, held by the compiler: a build without it gives
-// a delivery's settlement exactly the size of the driver channel it wraps.
+// a delivery's settlement exactly the size of the driver channel and its generation.
 #[cfg(not(feature = "testing"))]
-const _: () = assert!(size_of::<SettleRoute>() == size_of::<SettleSender>());
+const _: () = assert!(size_of::<SettleRoute>() == size_of::<(SettleSender, u64)>());
 
 /// Refuses a delay the consumer's own timer would cut short.
 ///
@@ -235,6 +239,9 @@ pub(crate) fn within_ack_timeout(
 /// repeated redelivery. The client queues acknowledgements asynchronously, so `Ok` means
 /// "queued", not "broker confirmed".
 ///
+/// After a successful seek of its subscription, a delivery read before it settles without
+/// sending anything, and every form answers `Ok`.
+///
 /// `nack_after(delay)` is the delayed form, and the delay is this process's: Pulsar's negative
 /// acknowledgement carries none, so the delivery is held unacknowledged until the delay is over
 /// and the negative acknowledgement goes out then. The redelivery itself is the broker's, and so
@@ -263,6 +270,7 @@ impl PulsarMessage {
     pub(crate) fn new(
         message: &pulsar::consumer::Message<Vec<u8>>,
         settle: SettleSender,
+        generation: u64,
         ack_timeout: Option<Duration>,
     ) -> Self {
         let metadata = message.metadata();
@@ -280,7 +288,7 @@ impl PulsarMessage {
             headers,
             topic: message.topic.clone(),
             id: message.message_id().clone(),
-            settle: SettleRoute::Driver(settle),
+            settle: SettleRoute::Driver(settle, generation),
             ack_timeout,
         }
     }
@@ -328,7 +336,7 @@ impl PulsarMessage {
     /// message.
     pub(crate) fn seeker(&self) -> PulsarSeeker {
         match &self.settle {
-            SettleRoute::Driver(driver) => PulsarSeeker::new(driver.clone()),
+            SettleRoute::Driver(driver, _) => PulsarSeeker::new(driver.clone()),
             #[cfg(feature = "testing")]
             SettleRoute::InProcess(settlement) => settlement.seeker(),
         }
@@ -342,6 +350,7 @@ pub(crate) async fn send_settle(
     topic: String,
     id: MessageIdData,
     kind: SettleKind,
+    generation: u64,
 ) -> Result<(), AckError> {
     let (done, wait) = oneshot::channel();
     driver
@@ -349,6 +358,7 @@ pub(crate) async fn send_settle(
             topic,
             id,
             kind,
+            generation,
             done,
         }))
         .map_err(|_| AckError::Broker(Box::from("the subscription's driver task has shut down")))?;
@@ -387,8 +397,8 @@ impl IncomingMessage for PulsarMessage {
 impl Settle for PulsarMessage {
     async fn ack(self) -> Result<(), AckError> {
         match self.settle {
-            SettleRoute::Driver(driver) => {
-                send_settle(driver, self.topic, self.id, SettleKind::Ack).await
+            SettleRoute::Driver(driver, generation) => {
+                send_settle(driver, self.topic, self.id, SettleKind::Ack, generation).await
             }
             #[cfg(feature = "testing")]
             SettleRoute::InProcess(settlement) => {
@@ -407,7 +417,9 @@ impl Settle for PulsarMessage {
             SettleKind::Ack
         };
         match self.settle {
-            SettleRoute::Driver(driver) => send_settle(driver, self.topic, self.id, kind).await,
+            SettleRoute::Driver(driver, generation) => {
+                send_settle(driver, self.topic, self.id, kind, generation).await
+            }
             #[cfg(feature = "testing")]
             SettleRoute::InProcess(settlement) => {
                 if requeue {
@@ -453,11 +465,12 @@ impl Settle for PulsarMessage {
             return ready(Err(err));
         }
         match self.settle {
-            SettleRoute::Driver(driver) => {
+            SettleRoute::Driver(driver, generation) => {
                 let cmd = DriverCmd::NackAfter(NackAfterCmd {
                     topic: self.topic,
                     id: self.id,
                     delay,
+                    generation,
                     back: driver.clone(),
                 });
                 if driver.send(cmd).is_err() {

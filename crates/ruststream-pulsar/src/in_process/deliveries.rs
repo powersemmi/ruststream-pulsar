@@ -68,6 +68,7 @@ impl Queued {
                     seq: delivery.seq,
                     topic: delivery.topic.clone(),
                     redeliveries: delivery.redeliveries,
+                    seeks: delivery.seeks,
                     coordinator: self.coordinator.clone(),
                     unsettled: Some(delivery.clone()),
                 };
@@ -115,6 +116,7 @@ pub(crate) struct Settlement {
     /// The topic's full name, which is the one the router knows it by.
     topic: String,
     redeliveries: u32,
+    seeks: u32,
     coordinator: Option<Coordinator>,
     /// The delivery until it is settled: one dropped without a settlement stays unacknowledged
     /// on its consumer, and comes back once that consumer closes.
@@ -162,6 +164,7 @@ impl Settlement {
             seq: self.seq,
             topic: mem::take(&mut self.topic),
             redeliveries: self.redeliveries,
+            seeks: self.seeks,
         }
     }
 
