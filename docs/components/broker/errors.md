@@ -20,7 +20,7 @@ The client's error behind it is its `source`, so the client library's types stay
 | `Subscribe` | the server refused a consumer, naming the topic or the pattern |
 | `Receive` | an open consumer's stream failed or ended |
 | `Publish` | a producer could not open, the server refused a message, the payload is over [`max_message_size`](./max-message-size.md), or a header value is not UTF-8 text |
-| `NotConnected` | a publisher or a seek was used after the broker [shut down](./shutdown.md) |
+| `NotConnected` | a publisher or a seek was used after the broker [shut down](./shutdown.md), or a [seek](../positions/seek.md) after its subscription ended |
 | `Invalid` | a descriptor or a destination is not valid: an empty name, a malformed topic, a pattern that is no regular expression, a bare name with no default subscription |
 
 A service meets the error in two places.

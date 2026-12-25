@@ -28,6 +28,7 @@ On the other types a refused seek closes nothing.
 While an exclusive subscription is closed, another instance waiting to attach can take it; [`Failover`](../subscriptions/subscription-type.md) is the type for a standby.
 A seeker is a value, so a handler can keep it and move the subscription later from elsewhere, as the [PulsarPosition](./index.md) example does.
 A seek after the service shut down, or once the subscription has ended, returns [`PulsarError::NotConnected`](api:ruststream_pulsar::PulsarError::NotConnected).
+A kept seeker does not hold the subscription open: the next subscriber can take it.
 A batch handler reaches the same key through its [`PulsarBatchContext`](../context/batch-context.md).
 A position that has to apply on each boot belongs in [`start_at`](./start-at.md) instead.
 
