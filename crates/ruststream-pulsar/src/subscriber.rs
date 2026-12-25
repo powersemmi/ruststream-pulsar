@@ -25,6 +25,7 @@ use pulsar::{Pulsar, TokioExecutor};
 use ruststream::{
     AckError, BatchStream, BatchSubscriber, BufferedSubscriber, Seekable, Subscriber,
 };
+use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tracing::warn;
@@ -256,7 +257,9 @@ impl PulsarSubscriber {
 /// another process or through another subscriber, acknowledges what it holds as usual.
 ///
 /// Once the subscription's stream has ended or its subscriber is dropped, a seek returns
-/// [`PulsarError::NotConnected`] and moves nothing.
+/// [`PulsarError::NotConnected`] and moves nothing. The handle does not hold the subscription
+/// open: a seek under way when the subscriber is dropped is finished and answered, and the
+/// subscription closes after it.
 ///
 /// One type serves both transports, so a service that repositions itself reads the same
 /// [`SeekHandle`](crate::SeekHandle) key whether it runs against a server or in process under
@@ -271,7 +274,9 @@ pub struct PulsarSeeker {
 #[derive(Clone)]
 enum SeekerKind {
     /// A live consumer, repositioned through its subscription's driver task.
-    Consumer(SettleSender),
+    /// Weak: a handle a service keeps must not keep the consumer of a dropped subscription
+    /// attached.
+    Consumer(WeakUnboundedSender<DriverCmd>),
     /// An in-process subscription, repositioned over the transport's retained log.
     #[cfg(feature = "testing")]
     InProcess(LogSeeker),
@@ -286,9 +291,9 @@ impl std::fmt::Debug for PulsarSeeker {
 impl PulsarSeeker {
     /// Mints a handle over the subscription's driver channel. Cloning the sender is a
     /// reference-count bump, so a per-delivery context costs no allocation.
-    pub(crate) fn new(cmd: SettleSender) -> Self {
+    pub(crate) fn new(cmd: &SettleSender) -> Self {
         Self {
-            inner: SeekerKind::Consumer(cmd),
+            inner: SeekerKind::Consumer(cmd.downgrade()),
         }
     }
 
@@ -311,7 +316,9 @@ impl ruststream::Seeker for PulsarSeeker {
                 let (done, wait) = oneshot::channel();
                 // A driver that is gone means the subscription is closed, which the in-process
                 // arm reports the same way.
-                cmd.send(DriverCmd::Seek(SeekCmd { position: to, done }))
+                cmd.upgrade()
+                    .ok_or(PulsarError::NotConnected)?
+                    .send(DriverCmd::Seek(SeekCmd { position: to, done }))
                     .map_err(|_| PulsarError::NotConnected)?;
                 wait.await.map_err(|_| PulsarError::NotConnected)?
             }
@@ -326,7 +333,7 @@ impl Seekable for Deliveries {
 
     fn seeker(&self) -> PulsarSeeker {
         match self {
-            Self::Consumer(consumer) => PulsarSeeker::new(consumer.cmd.clone()),
+            Self::Consumer(consumer) => PulsarSeeker::new(&consumer.cmd),
             #[cfg(feature = "testing")]
             Self::InProcess(queued) => queued.seeker(),
         }
@@ -631,7 +638,7 @@ mod tests {
         let (cmd, driver) = mpsc::unbounded_channel();
         drop(driver);
 
-        let refused = PulsarSeeker::new(cmd)
+        let refused = PulsarSeeker::new(&cmd)
             .seek(PulsarPosition::earliest())
             .await
             .expect_err("no driver is left to seek");
@@ -644,7 +651,7 @@ mod tests {
     #[tokio::test]
     async fn a_seek_the_driver_drops_unanswered_reports_not_connected() {
         let (cmd, mut driver) = mpsc::unbounded_channel();
-        let seeker = PulsarSeeker::new(cmd);
+        let seeker = PulsarSeeker::new(&cmd);
 
         let (refused, ()) = tokio::join!(seeker.seek(PulsarPosition::earliest()), async {
             drop(driver.recv().await);

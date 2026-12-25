@@ -336,7 +336,7 @@ impl PulsarMessage {
     /// message.
     pub(crate) fn seeker(&self) -> PulsarSeeker {
         match &self.settle {
-            SettleRoute::Driver(driver, _) => PulsarSeeker::new(driver.clone()),
+            SettleRoute::Driver(driver, _) => PulsarSeeker::new(driver),
             #[cfg(feature = "testing")]
             SettleRoute::InProcess(settlement) => settlement.seeker(),
         }
