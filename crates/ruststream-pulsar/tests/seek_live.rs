@@ -9,7 +9,8 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
 use ruststream::{
-    HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker, Settle, Subscriber,
+    ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker,
+    Settle, Subscriber,
 };
 use ruststream_pulsar::{
     ConnectedPulsarBroker, PulsarBroker, PulsarError, PulsarMessage, PulsarPosition,
@@ -24,6 +25,12 @@ use crate::live::{RECV_TIMEOUT, admin, connect, test_url, unique};
 /// How long an operation that a healthy broker answers at once may take before it counts as
 /// stuck. A seek is one command and a resubscribe.
 const BOUND: Duration = Duration::from_secs(20);
+
+/// Longer than a seek waits for one of its steps.
+const SLOW: Duration = Duration::from_secs(13);
+
+/// Past the client's receive queue (1000) and the driver's channel (16).
+const OVERFLOW: usize = 2000;
 
 /// Well inside the client's receive queue.
 const FITS: usize = 200;
@@ -149,6 +156,20 @@ async fn a_seek_over_a_backlog_inside_the_receive_queue_resolves() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_over_a_backlog_beyond_the_receive_queue_resolves() {
+    if let Some(result) = seek_over_backlog(SubscriptionType::Shared, OVERFLOW, "p5-over").await {
+        result.expect("seek succeeds");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_on_an_exclusive_subscription_resolves() {
+    if let Some(result) = seek_over_backlog(SubscriptionType::Exclusive, FITS, "p5-excl").await {
+        result.expect("seek succeeds");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seek_on_a_failover_subscription_resolves() {
     if let Some(result) = seek_over_backlog(SubscriptionType::Failover, FITS, "p5-fail").await {
         result.expect("seek succeeds");
@@ -160,6 +181,252 @@ async fn a_seek_on_a_key_shared_subscription_resolves() {
     if let Some(result) = seek_over_backlog(SubscriptionType::KeyShared, FITS, "p5-key").await {
         result.expect("seek succeeds");
     }
+}
+
+/// A pattern that matches no topic yet has no log to move over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_on_a_pattern_that_matches_nothing_resolves() {
+    let Some(url) = test_url() else { return };
+    let broker = connect(&url).await;
+    let pattern = format!("persistent://public/default/{}-.*", unique("p5-none"));
+    let subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::pattern(pattern, unique("sub")))
+        .await
+        .expect("subscription opens");
+
+    timeout(BOUND, subscriber.seeker().seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect("seek succeeds");
+}
+
+/// Publishes `each` numbered messages to every topic of `descriptor`, lets the client's queues
+/// fill, seeks to the beginning, and expects every message again.
+async fn replays_a_backlog_after_a_seek(
+    descriptor: PulsarSubscription,
+    topics: &[String],
+    subscription: &str,
+    each: usize,
+) {
+    let Some(url) = test_url() else { return };
+    let broker = connect(&url).await;
+    let mut subscriber = broker
+        .subscribe_descriptor(descriptor)
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    for (at, topic) in topics.iter().enumerate() {
+        publish_numbered(&broker, topic, at * each..(at + 1) * each).await;
+    }
+    let mut stream = pin!(subscriber.stream());
+    // Acknowledged while the client's queue is full: the replay brings it all the same.
+    next(&mut stream).await.ack().await.expect("ack");
+    sleep(QUIET).await;
+
+    let started = Instant::now();
+    timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect("seek succeeds");
+    eprintln!(
+        "{subscription}: seek over {} messages took {:?}",
+        each * topics.len(),
+        started.elapsed()
+    );
+
+    let mut seen = drain_quiet(&mut stream).await;
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (0..each * topics.len()).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_over_a_long_backlog_of_an_exclusive_subscription_replays_it() {
+    let topic = unique("p5-excl-long");
+    let subscription = unique("sub");
+    replays_a_backlog_after_a_seek(
+        PulsarSubscription::new(&topic, &subscription)
+            .subscription_type(SubscriptionType::Exclusive),
+        std::slice::from_ref(&topic),
+        &subscription,
+        OVERFLOW,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_over_the_backlogs_of_several_topics_replays_them() {
+    let topics = [unique("p5-many-a"), unique("p5-many-b")];
+    let subscription = unique("sub");
+    replays_a_backlog_after_a_seek(
+        PulsarSubscription::topics(topics.clone(), &subscription),
+        &topics,
+        &subscription,
+        OVERFLOW,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_over_the_backlog_of_a_partitioned_topic_replays_it() {
+    if test_url().is_none() {
+        return;
+    }
+    let topic = unique("p5-parts");
+    admin::create_partitioned_topic(&topic, 3).await;
+    let subscription = unique("sub");
+    replays_a_backlog_after_a_seek(
+        PulsarSubscription::new(&topic, &subscription),
+        std::slice::from_ref(&topic),
+        &subscription,
+        2 * OVERFLOW,
+    )
+    .await;
+}
+
+/// The consumer that sent the seek is gone before the delivering one is opened: an exclusive
+/// subscription that met it as busy would wait out the client's retry delay of five seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_on_an_exclusive_subscription_does_not_wait_for_a_busy_consumer() {
+    let Some(url) = test_url() else { return };
+    let broker = connect(&url).await;
+    let topic = unique("p2-excl-busy");
+    let mut subscriber = broker
+        .subscribe_descriptor(
+            PulsarSubscription::new(&topic, unique("sub"))
+                .subscription_type(SubscriptionType::Exclusive),
+        )
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&broker, &topic, 0..10).await;
+    let mut stream = pin!(subscriber.stream());
+    next(&mut stream).await.ack().await.expect("ack");
+
+    for round in 0..10 {
+        let started = Instant::now();
+        timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+            .await
+            .expect("seek resolves")
+            .expect("seek succeeds");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "seek {round} took {took:?}");
+        next(&mut stream).await.ack().await.expect("ack");
+    }
+}
+
+/// An acknowledgement that reaches the server after the seek's answer finds its consumer
+/// disconnected: the message is replayed all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acknowledgement_that_arrives_after_the_seek_leaves_the_message_in_the_replay() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let publisher = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p2-late-ack");
+    let subscription = unique("sub");
+    let mut subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, &subscription))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&publisher, &topic, 0..10).await;
+    dispatch_settles(&topic, &subscription).await;
+    let mut stream = pin!(subscriber.stream());
+    let first = next(&mut stream).await;
+    let acknowledged = number(&first);
+
+    proxy.stall_the_next_ack(Duration::from_secs(3));
+    first.ack().await.expect("ack");
+    timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect("seek succeeds");
+
+    let seen = drain_quiet(&mut stream).await;
+    let (answered, released) = proxy.seek_and_held_ack_times();
+    let answered = answered.expect("the broker answered the seek");
+    let released = released.expect("the acknowledgement was held");
+    assert!(
+        released > answered,
+        "the acknowledgement left {:?} before the answer",
+        answered - released
+    );
+    assert!(
+        seen.contains(&acknowledged),
+        "message {acknowledged} left the replay: {seen:?}"
+    );
+}
+
+/// A refused seek on a subscription that is not exclusive closes nothing, however full the
+/// client's queue is: every message still comes, and comes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_seek_over_a_full_client_queue_repeats_nothing() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let publisher = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p1-full-refused");
+    let subscription = unique("sub");
+    let mut subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, &subscription))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&publisher, &topic, 0..OVERFLOW).await;
+    dispatch_settles(&topic, &subscription).await;
+    let mut stream = pin!(subscriber.stream());
+    next(&mut stream).await.ack().await.expect("ack");
+
+    proxy.refuse_the_next_seek();
+    timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("the broker took the seek");
+
+    let mut seen = drain_quiet(&mut stream).await;
+    seen.sort_unstable();
+    assert_eq!(
+        seen.len(),
+        OVERFLOW - 1,
+        "messages came more than once or not at all"
+    );
+    assert_eq!(seen, (1..OVERFLOW).collect::<Vec<_>>());
+}
+
+/// On an exclusive subscription the consumer is closed before the seek is sent, so a refused
+/// seek brings back what was not acknowledged from the server; some of it twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_seek_on_an_exclusive_subscription_loses_nothing() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let publisher = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p1-excl-refused");
+    let subscription = unique("sub");
+    let mut subscriber = broker
+        .subscribe_descriptor(
+            PulsarSubscription::new(&topic, &subscription)
+                .subscription_type(SubscriptionType::Exclusive),
+        )
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&publisher, &topic, 0..100).await;
+    dispatch_settles(&topic, &subscription).await;
+    let mut stream = pin!(subscriber.stream());
+    next(&mut stream).await.ack().await.expect("ack");
+
+    proxy.refuse_the_next_seek();
+    timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("the broker took the seek");
+
+    let mut seen = drain_quiet(&mut stream).await;
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, (1..100).collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -283,7 +550,7 @@ async fn a_seek_that_fails_after_the_cursor_moved_loses_nothing() {
     let mut stream = pin!(subscriber.stream());
     next(&mut stream).await.ack().await.expect("ack");
 
-    proxy.refuse_new_consumers();
+    proxy.refuse_new_consumers_after_the_next_seek();
     let answer = timeout(BOUND, seeker.seek(PulsarPosition::latest()))
         .await
         .expect("seek resolves");
@@ -295,6 +562,74 @@ async fn a_seek_that_fails_after_the_cursor_moved_loses_nothing() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen, (1..100).collect::<Vec<_>>());
+}
+
+/// While the subscription cannot be opened again, the tries spread out: ten seconds of refusals
+/// are a handful of them, not ten a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_that_cannot_be_reopened_is_tried_ever_more_rarely() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p3-backoff");
+    let subscriber = broker
+        .subscribe_descriptor(
+            PulsarSubscription::new(&topic, unique("sub"))
+                .subscription_type(SubscriptionType::Exclusive),
+        )
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+
+    proxy.refuse_new_consumers_after_the_next_seek();
+    timeout(BOUND, seeker.seek(PulsarPosition::latest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("a new consumer opened");
+
+    // The seek's own consumer is refused too, a few times in as long as the client takes.
+    let refused = proxy.refused_subscribes();
+    assert!(refused > 1, "the subscription was not tried again");
+    assert!(refused < 15, "{refused} subscribes were refused");
+}
+
+/// The client a seek is sent through goes with the broker's own: once the broker is shut down
+/// and the subscription dropped, no connection is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shut_down_broker_leaves_no_connection_of_a_seek_behind() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p6-closed");
+    let subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, unique("sub")))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    let before = proxy.open_connections();
+    timeout(BOUND, seeker.seek(PulsarPosition::latest()))
+        .await
+        .expect("seek resolves")
+        .expect("seek succeeds");
+    let with_seek = proxy.open_connections();
+    assert!(
+        with_seek > before,
+        "the seek opened no connection of its own"
+    );
+
+    drop((subscriber, seeker));
+    broker.shutdown().await.expect("shutdown");
+    let closed = timeout(BOUND, async {
+        while proxy.open_connections() > 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "{} of {with_seek} connections are still open",
+        proxy.open_connections()
+    );
 }
 
 /// A stream polled beside a seek: nothing is handed out while the seek is under way, and the
@@ -345,6 +680,162 @@ async fn a_stream_polled_beside_a_refused_seek_holds_its_deliveries_until_the_an
     );
     seen.sort_unstable();
     assert_eq!(seen, (1..100).collect::<Vec<_>>());
+}
+
+/// A seek through a handle that outlived its subscription is refused, as in process: a consumer
+/// opened for it would hold messages that nobody reads.
+async fn a_seek_nobody_reads_after(
+    subscription: &str,
+    topic: &str,
+    seeker: &impl Seeker<Position = PulsarPosition, Error = PulsarError>,
+) {
+    let refused = timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("a subscription nobody reads was moved");
+    assert!(matches!(refused, PulsarError::NotConnected), "{refused:?}");
+    let stats = admin::subscription_stats(topic, subscription).await;
+    assert_eq!(stats["msgBacklog"], 9, "the seek moved the cursor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_after_the_subscriber_is_dropped_is_refused() {
+    let Some(url) = test_url() else { return };
+    let broker = connect(&url).await;
+    let topic = unique("p6-dropped");
+    let subscription = unique("sub");
+    let mut subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, &subscription))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&broker, &topic, 0..10).await;
+    next(&mut pin!(subscriber.stream()))
+        .await
+        .ack()
+        .await
+        .expect("ack");
+    // The client sends an acknowledgement after it has answered it.
+    sleep(Duration::from_secs(1)).await;
+    drop(subscriber);
+
+    a_seek_nobody_reads_after(&subscription, &topic, &seeker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_after_the_stream_ended_is_refused() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let publisher = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p6-ended");
+    let subscription = unique("sub");
+    let mut subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, &subscription))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&publisher, &topic, 0..10).await;
+    let mut stream = pin!(subscriber.stream());
+    next(&mut stream).await.ack().await.expect("ack");
+    sleep(Duration::from_secs(1)).await;
+    proxy.lose_the_consumers();
+    timeout(BOUND, async { while stream.next().await.is_some() {} })
+        .await
+        .expect("the stream ends");
+    proxy.serve_again();
+
+    a_seek_nobody_reads_after(&subscription, &topic, &seeker).await;
+}
+
+/// The seek's own connection cannot be made while the subscription's is healthy: the seek gives
+/// up, and the acknowledgement behind it is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_that_cannot_connect_gives_up() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p6-mute");
+    let mut subscriber = broker
+        .subscribe_descriptor(PulsarSubscription::new(&topic, unique("sub")))
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+    publish_numbered(&broker, &topic, 0..1).await;
+    let held = next(&mut pin!(subscriber.stream())).await;
+
+    proxy.mute_new_connections();
+    // Polled in this order, the seek reaches the driver first.
+    let (sought, acked) = join!(
+        timeout(BOUND, seeker.seek(PulsarPosition::earliest())),
+        timeout(BOUND, held.ack()),
+    );
+    sought
+        .expect("seek resolves")
+        .expect_err("the seek reached the broker");
+    acked.expect("ack resolves").expect("ack succeeds");
+}
+
+/// The server attaches the seek's consumer and answers only after the seek has given up on it.
+/// That consumer is closed: left there, it would keep an exclusive subscription from its own service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seek_that_gives_up_on_a_slow_subscribe_frees_the_subscription() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let publisher = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p6-slow");
+    let mut subscriber = broker
+        .subscribe_descriptor(
+            PulsarSubscription::new(&topic, unique("sub"))
+                .subscription_type(SubscriptionType::Exclusive),
+        )
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+
+    proxy.stall_the_next_new_consumer(SLOW);
+    timeout(BOUND * 2, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("the seek waited for the subscribe");
+    publish_numbered(&publisher, &topic, 0..1).await;
+
+    assert_eq!(number(&next(&mut pin!(subscriber.stream())).await), 0);
+}
+
+/// The subscriber is dropped while its consumer is still being opened again after a seek: the
+/// consumer whose answer comes late is closed, and the next subscriber takes the subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_while_the_subscription_is_reopened_frees_it() {
+    let Some(url) = test_url() else { return };
+    let proxy = FaultProxy::start(&url);
+    let other = connect(&url).await;
+    let broker = connect(proxy.url()).await;
+    let topic = unique("p6-reopen");
+    let descriptor = PulsarSubscription::new(&topic, unique("sub"))
+        .subscription_type(SubscriptionType::Exclusive);
+    let subscriber = broker
+        .subscribe_descriptor(descriptor.clone())
+        .await
+        .expect("subscription opens");
+    let seeker = subscriber.seeker();
+
+    // Refused, so the first new consumer after it is the delivering one.
+    proxy.refuse_the_next_seek();
+    proxy.stall_the_new_consumer_after_the_next_seek(SLOW);
+    timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        .await
+        .expect("seek resolves")
+        .expect_err("the broker took the seek");
+    drop(subscriber);
+    // Past the moment the late answer reaches the client.
+    sleep(SLOW).await;
+
+    timeout(BOUND, other.subscribe_descriptor(descriptor))
+        .await
+        .expect("the dropped subscription is still attached")
+        .expect("subscription opens");
 }
 
 enum Settled {
@@ -636,18 +1127,214 @@ mod service {
     use ruststream::testing::TestApp;
     use ruststream_pulsar::prelude::*;
     use serde::{Deserialize, Serialize};
-    use tokio::sync::mpsc;
-    use tokio::time::timeout;
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::time::{Instant, sleep, timeout};
 
-    use super::{QUIET, publish_numbered};
+    use super::{BOUND, OVERFLOW, QUIET, dispatch_settles, publish_numbered};
+    use crate::live::proxy::FaultProxy;
     use crate::live::{connect, test_url, unique};
+
+    /// How long the service gives in-flight handlers on the way down.
+    const SHUTDOWN: Duration = Duration::from_secs(5);
 
     #[derive(Deserialize, Outgoing, Serialize)]
     #[serde(transparent)]
     struct Number(usize);
 
+    /// What the handlers share: the gate the test opens once the backlog is in, and where the
+    /// answer of the seek goes.
+    #[derive(Clone)]
+    struct Probe {
+        backlog_in: Arc<Semaphore>,
+        answered: mpsc::UnboundedSender<bool>,
+    }
+
+    #[derive(Clone, FromRef)]
+    struct AppState {
+        probe: Probe,
+    }
+
+    /// Every handler waits for the backlog to be in, so the workers do not eat it first. The
+    /// first message's handler then seeks.
+    async fn seek_on_the_first(number: usize, seeker: &PulsarSeeker, probe: &Probe) {
+        drop(probe.backlog_in.acquire().await.expect("open"));
+        if number == 0 {
+            let answer = seeker.seek(PulsarPosition::latest()).await;
+            probe
+                .answered
+                .send(answer.is_ok())
+                .expect("the test listens");
+        }
+    }
+
     fn topic_of(name: &str) -> String {
         unique(name)
+    }
+
+    #[subscriber(PulsarSubscription::new(topic_of("p5-one"), unique("sub")))]
+    async fn one(
+        job: &Number,
+        Ctx(seeker): Ctx<SeekHandle>,
+        State(probe): State<Probe>,
+    ) -> HandlerOutcome {
+        seek_on_the_first(job.0, &seeker, &probe).await;
+        HandlerOutcome::ack()
+    }
+
+    #[subscriber(PulsarSubscription::new(topic_of("p5-four"), unique("sub")))]
+    async fn four(
+        job: &Number,
+        Ctx(seeker): Ctx<SeekHandle>,
+        State(probe): State<Probe>,
+    ) -> HandlerOutcome {
+        seek_on_the_first(job.0, &seeker, &probe).await;
+        HandlerOutcome::ack()
+    }
+
+    #[subscriber(PulsarSubscription::new(topic_of("p5-batch"), unique("sub")))]
+    async fn batched(
+        jobs: &[Number],
+        ctx: &mut Context<'_, PulsarBatchContext>,
+        State(probe): State<Probe>,
+    ) -> HandlerOutcome {
+        if let Some(first) = jobs.first() {
+            seek_on_the_first(first.0, ctx.context(SeekHandle), &probe).await;
+        }
+        HandlerOutcome::ack()
+    }
+
+    /// The test's ends of the probe, and the probe itself.
+    fn probe() -> (Probe, Arc<Semaphore>, mpsc::UnboundedReceiver<bool>) {
+        let backlog_in = Arc::new(Semaphore::new(0));
+        let (answered, answers) = mpsc::unbounded_channel();
+        let probe = Probe {
+            backlog_in: Arc::clone(&backlog_in),
+            answered,
+        };
+        (probe, backlog_in, answers)
+    }
+
+    /// The service before its subscription is mounted.
+    macro_rules! service {
+        ($probe:ident, $url:expr, |$b:ident| $mount:expr) => {
+            RustStream::new(AppInfo::new("seek", "0.1.0"))
+                .shutdown_timeout(SHUTDOWN)
+                .on_startup(async move |()| Ok::<_, Infallible>(AppState { probe: $probe }))
+                .with_broker(PulsarBroker::new($url), |$b| $mount)
+        };
+    }
+
+    #[subscriber(PulsarSubscription::new(topic_of("p4-stop"), unique("sub")))]
+    async fn stalled(
+        _job: &Number,
+        Ctx(seeker): Ctx<SeekHandle>,
+        State(probe): State<Probe>,
+    ) -> HandlerOutcome {
+        let answer = seeker.seek(PulsarPosition::latest()).await;
+        probe
+            .answered
+            .send(answer.is_ok())
+            .expect("the test listens");
+        HandlerOutcome::ack()
+    }
+
+    /// The handler is waiting for a seek the server has not heard of yet when the service is told
+    /// to stop: the stop takes the time it gives in-flight handlers, not the seek's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_stops_within_its_limit_while_a_seek_is_stalled() {
+        let Some(url) = test_url() else { return };
+        let proxy = FaultProxy::start(&url);
+        let (probe, _backlog_in, mut answers) = probe();
+        let running = service!(probe, proxy.url(), |b| b.include(stalled))
+            .start()
+            .await
+            .expect("the service starts");
+        proxy.stall_the_next_seek(Duration::from_secs(60));
+        let publisher = connect(&url).await;
+        publish_numbered(&publisher, &unique("p4-stop"), 0..1).await;
+        timeout(BOUND, async {
+            while !proxy.holds_the_seek() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the handler seeks");
+        assert!(answers.try_recv().is_err(), "the seek was answered");
+
+        let started = Instant::now();
+        timeout(SHUTDOWN * 3, running.shutdown())
+            .await
+            .expect("the service stops")
+            .expect("the service stops cleanly");
+        let took = started.elapsed();
+        eprintln!("p4-stop: stopped in {took:?}");
+        assert!(took < SHUTDOWN * 2, "the stop took {took:?}");
+    }
+
+    /// Starts the service, fills the backlog behind the first handler, lets it seek, and stops
+    /// the service.
+    // Starting an app is not a `Send` future, and the test awaits it in place.
+    #[allow(clippy::future_not_send)]
+    async fn run(
+        app: impl App<State = AppState>,
+        url: &str,
+        name: &str,
+        backlog_in: &Semaphore,
+        answers: &mut mpsc::UnboundedReceiver<bool>,
+    ) {
+        let running = app.start().await.expect("the service starts");
+
+        let publisher = connect(url).await;
+        let topic = unique(name);
+        publish_numbered(&publisher, &topic, 0..OVERFLOW).await;
+        dispatch_settles(&topic, &unique("sub")).await;
+        backlog_in.add_permits(1);
+
+        let seek = timeout(BOUND, answers.recv()).await;
+        let stopped = timeout(SHUTDOWN * 3, running.shutdown()).await;
+        eprintln!(
+            "{name}: seek {}, stop {}",
+            if seek.is_ok() { "answered" } else { "STUCK" },
+            match &stopped {
+                Ok(Ok(())) => "returned cleanly".to_owned(),
+                Ok(Err(err)) => format!("returned {err}"),
+                Err(_) => "STUCK".to_owned(),
+            }
+        );
+        assert!(
+            stopped.is_ok(),
+            "the service did not stop in {:?}",
+            SHUTDOWN * 3
+        );
+        assert_eq!(
+            seek.ok().flatten(),
+            Some(true),
+            "seek did not resolve in {BOUND:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_with_one_worker_seeks_over_a_long_backlog() {
+        let Some(url) = test_url() else { return };
+        let (probe, gate, mut answers) = probe();
+        let app = service!(probe, &url, |b| b.include(one));
+        run(app, &url, "p5-one", &gate, &mut answers).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_service_with_four_workers_seeks_over_a_long_backlog() {
+        let Some(url) = test_url() else { return };
+        let (probe, gate, mut answers) = probe();
+        let app = service!(probe, &url, |b| b.include(four.workers(nonzero!(4))));
+        run(app, &url, "p5-four", &gate, &mut answers).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_service_seeks_over_a_long_backlog() {
+        let Some(url) = test_url() else { return };
+        let (probe, gate, mut answers) = probe();
+        let app = service!(probe, &url, |b| b.include(batched.batch(nonzero!(100))));
+        run(app, &url, "p5-batch", &gate, &mut answers).await;
     }
 
     /// Seeks back once, on message 2000 of a log of 2900, and reports every delivery.

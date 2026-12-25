@@ -21,8 +21,13 @@ A delivery read before a successful seek is no longer settled: its `ack`, `nack`
 So a handler that seeks to before its own message is given it again, whatever it returns.
 Another instance on a shared subscription acknowledges what it holds as usual, and the seek cannot stop it.
 A batch still being assembled is the exception: it closes with the deliveries it had taken.
+A seek attaches a second consumer to the subscription for as long as it takes, so a limit the server puts on consumers per subscription has to leave room for one.
+On an [`Exclusive`](../subscriptions/subscription-type.md) subscription it closes the delivering consumer first.
+A seek refused there brings back from the server what was not acknowledged, and a handler can see a message twice.
+On the other types a refused seek closes nothing.
+While an exclusive subscription is closed, another instance waiting to attach can take it; [`Failover`](../subscriptions/subscription-type.md) is the type for a standby.
 A seeker is a value, so a handler can keep it and move the subscription later from elsewhere, as the [PulsarPosition](./index.md) example does.
-A seek after the service shut down returns [`PulsarError::NotConnected`](api:ruststream_pulsar::PulsarError::NotConnected).
+A seek after the service shut down, or once the subscription has ended, returns [`PulsarError::NotConnected`](api:ruststream_pulsar::PulsarError::NotConnected).
 A batch handler reaches the same key through its [`PulsarBatchContext`](../context/batch-context.md).
 A position that has to apply on each boot belongs in [`start_at`](./start-at.md) instead.
 

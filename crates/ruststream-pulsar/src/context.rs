@@ -31,17 +31,17 @@ use crate::subscriber::PulsarSeeker;
 /// #[derive(Deserialize)]
 /// struct Job {
 ///     id: u64,
-///     rewind: bool,
+///     resume_at: Option<u64>,
 /// }
 ///
-/// /// Logs where each job sits, and replays the retained backlog when a job asks for it.
+/// /// Logs where each job sits, and skips forward past a region the producer marked poisoned.
 /// #[subscriber(PulsarSubscription::new("jobs", "workers"))]
 /// async fn work(job: &Job, ctx: &mut Context<'_, PulsarContext>) -> HandlerOutcome {
 ///     tracing::info!(job = job.id, position = ?ctx.context(Position), "job received");
-///     if job.rewind
+///     if let Some(millis) = job.resume_at
 ///         && ctx
 ///             .context(SeekHandle)
-///             .seek(PulsarPosition::earliest())
+///             .seek(PulsarPosition::timestamp(millis))
 ///             .await
 ///             .is_err()
 ///     {
@@ -91,19 +91,19 @@ impl BuildContext<PulsarMessage> for PulsarContext {
 /// #[derive(Deserialize)]
 /// struct Job {
 ///     id: u64,
-///     rewind: bool,
+///     resume_at: Option<u64>,
 /// }
 ///
-/// /// A batch that carries the rewind marker replays the retained backlog once it is settled:
-/// /// the next batch opens at the beginning of the log.
+/// /// A batch with a job that marks a poisoned region skips past it: the next batch opens at the
+/// /// first job published after the region.
 /// #[subscriber(PulsarSubscription::new("jobs.bulk", "bulk-workers"))]
 /// async fn work(jobs: &[Job], ctx: &mut Context<'_, PulsarBatchContext>) -> HandlerOutcome {
 ///     let first = jobs.first().map(|job| job.id);
 ///     tracing::info!(count = jobs.len(), ?first, "jobs received");
-///     if jobs.iter().any(|job| job.rewind)
+///     if let Some(millis) = jobs.iter().filter_map(|job| job.resume_at).max()
 ///         && ctx
 ///             .context(SeekHandle)
-///             .seek(PulsarPosition::earliest())
+///             .seek(PulsarPosition::timestamp(millis))
 ///             .await
 ///             .is_err()
 ///     {

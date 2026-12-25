@@ -54,6 +54,8 @@ settle from wherever the handler runs. So the driver task owns the consumer. It 
 delivery on through a channel of 16, and takes back the acknowledgements and the seeks the
 deliveries send it. A [`PulsarMessage`](api:ruststream_pulsar::PulsarMessage) carries the way back
 to its driver, and a [`PulsarSeeker`](../components/positions/seek.md) uses the same way.
+A seek is sent by a second consumer that lives only for it, and the delivering consumer is then
+closed and opened anew.
 
 The client hands over one message at a time. A [batch handler](../components/subscriptions/batches.md)
 gets batches the runtime assembles in the service, as [Lanes](lanes.md) draws.

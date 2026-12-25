@@ -57,18 +57,18 @@ pub(crate) enum SettleKind {
 /// #[derive(Deserialize)]
 /// struct Tick {
 ///     price: f64,
-///     replay_from: Option<u64>,
+///     bad_until: Option<u64>,
 /// }
 ///
 /// /// A price board: the backlog is stale on startup, so the subscription opens at the tip, and
-/// /// a tick that asks for a replay rewinds it to a point in time.
+/// /// a tick that marks the feed bad up to a point in time skips the ticks before it.
 /// #[subscriber(
 ///     PulsarSubscription::new("ticks", "board"),
 ///     start_at(PulsarPosition::latest())
 /// )]
 /// async fn show(tick: &Tick, Ctx(seeker): Ctx<SeekHandle>) -> HandlerOutcome {
 ///     tracing::info!(price = tick.price, "tick shown");
-///     if let Some(millis) = tick.replay_from
+///     if let Some(millis) = tick.bad_until
 ///         && seeker.seek(PulsarPosition::timestamp(millis)).await.is_err()
 ///     {
 ///         return HandlerOutcome::retry();

@@ -126,8 +126,8 @@ mod batch {
     }
 
     // --8<-- [start:batch]
-    /// A batch with a job whose result was lost settles first; the seek then replays the
-    /// retained log, so the next batch opens at the beginning.
+    /// A batch with a job whose result was lost seeks back to replay the retained log: the next
+    /// batch opens at the beginning, and this one's jobs come again whatever it returns.
     #[subscriber(PulsarSubscription::new("jobs", "bulk"))]
     async fn work(
         jobs: &[Job],

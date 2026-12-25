@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pulsar::{Authentication, OperationRetryOptions, Pulsar, TokioExecutor};
+use pulsar::{Authentication, OperationRetryOptions, Pulsar, PulsarBuilder, TokioExecutor};
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{
@@ -157,6 +157,26 @@ pub(crate) enum Transport {
 #[cfg(not(feature = "testing"))]
 const _: () = assert!(size_of::<Transport>() == size_of::<Pulsar<TokioExecutor>>());
 
+/// Where a client dials and how it proves who it is.
+struct Dial {
+    url: String,
+    token: Option<String>,
+    retries: Option<OperationRetries>,
+}
+
+impl Dial {
+    fn builder(&self) -> PulsarBuilder<TokioExecutor> {
+        let mut builder = Pulsar::builder(self.url.clone(), TokioExecutor);
+        if let Some(token) = &self.token {
+            builder = builder.with_auth(Authentication {
+                name: "token".to_owned(),
+                data: token.clone().into_bytes(),
+            });
+        }
+        builder
+    }
+}
+
 /// The live client state shared by the connected form and every handle derived from it.
 ///
 /// Why runtime checks exist here at all: the client handle is `Clone` and would happily
@@ -170,6 +190,10 @@ pub(crate) struct Core {
     pub(crate) producers: Mutex<HashMap<String, Arc<Mutex<PulsarProducer>>>>,
     /// The subscription a bare topic name joins; see [`PulsarBroker::default_subscription`].
     default_subscription: Option<String>,
+    /// How to dial again, for the client seeks are sent through.
+    dial: Dial,
+    /// That client, dialled by the first seek.
+    seek_client: OnceCell<Pulsar<TokioExecutor>>,
     /// What registrations mounted by a bare topic name declared about their retries.
     pub(crate) declared_retries: DeclaredRetries,
     /// The largest payload a publish may carry; see [`PulsarBroker::max_message_size`].
@@ -191,11 +215,40 @@ impl Core {
             closed: AtomicBool::new(false),
             producers: Mutex::new(HashMap::new()),
             default_subscription: broker.default_subscription.clone(),
+            dial: Dial {
+                url: broker.url.clone(),
+                token: broker.token.clone(),
+                retries: broker.retries.clone(),
+            },
+            seek_client: OnceCell::new(),
             declared_retries: DeclaredRetries::default(),
             max_message_size: broker.max_message_size,
             #[cfg(feature = "testing")]
             opened: Subscriptions::default(),
         }
+    }
+
+    /// The client a seek is sent through. It never retries an operation: a seek has to hear that
+    /// the server is busy rather than wait it out.
+    pub(crate) async fn seek_client(&self) -> Result<Pulsar<TokioExecutor>, pulsar::Error> {
+        self.seek_client
+            .get_or_try_init(async || {
+                let mut retries =
+                    OperationRetryOptions::from(self.dial.retries.clone().unwrap_or_default());
+                retries.max_retries = Some(0);
+                self.dial
+                    .builder()
+                    .with_operation_retry_options(retries)
+                    .build()
+                    .await
+            })
+            .await
+            .cloned()
+    }
+
+    /// How long the client waits for the server to answer one operation.
+    pub(crate) fn operation_timeout(&self) -> Duration {
+        self.dial.retries.clone().unwrap_or_default().timeout
     }
 
     pub(crate) fn ensure_open(&self) -> Result<(), PulsarError> {
@@ -499,13 +552,12 @@ impl Broker for PulsarBroker {
         let core = self
             .cell
             .get_or_try_init(async || {
-                let mut builder = Pulsar::builder(self.url.clone(), TokioExecutor);
-                if let Some(token) = &self.token {
-                    builder = builder.with_auth(Authentication {
-                        name: "token".to_owned(),
-                        data: token.clone().into_bytes(),
-                    });
+                let mut builder = Dial {
+                    url: self.url.clone(),
+                    token: self.token.clone(),
+                    retries: None,
                 }
+                .builder();
                 if let Some(retries) = self.retries.clone() {
                     builder = builder.with_operation_retry_options(retries.into());
                 }
