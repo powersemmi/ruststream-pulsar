@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::pin::pin;
 use std::time::Duration;
 
+use futures::future::join_all;
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
 use ruststream::{
@@ -422,6 +423,46 @@ async fn a_refused_seek_over_a_full_client_queue_repeats_nothing() {
         "messages came more than once or not at all"
     );
     assert_eq!(seen, (1..OVERFLOW).collect::<Vec<_>>());
+}
+
+/// The consumer that sends the seek stays a standby on a failover subscription: as the active one
+/// it would have the server deliver everything unacknowledged again once it left. The server picks
+/// among equals by name, which the client makes up, so one subscription alone could be lucky. The
+/// seek is held past the second the server waits before it moves the cursor to a new active one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_seek_on_a_failover_subscription_repeats_nothing() {
+    join_all((0..8).map(|round| async move {
+        let Some(url) = test_url() else { return };
+        let proxy = FaultProxy::start(&url);
+        let publisher = connect(&url).await;
+        let broker = connect(proxy.url()).await;
+        let topic = unique(&format!("p1-fail-refused{round}"));
+        let subscription = unique("sub");
+        let mut subscriber = broker
+            .subscribe_descriptor(
+                PulsarSubscription::new(&topic, &subscription)
+                    .subscription_type(SubscriptionType::Failover),
+            )
+            .await
+            .expect("subscription opens");
+        let seeker = subscriber.seeker();
+        publish_numbered(&publisher, &topic, 0..FITS).await;
+        dispatch_settles(&topic, &subscription).await;
+        let mut stream = pin!(subscriber.stream());
+        next(&mut stream).await.ack().await.expect("ack");
+
+        proxy.refuse_the_next_seek();
+        proxy.stall_the_next_seek(Duration::from_secs(3));
+        timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+            .await
+            .expect("seek resolves")
+            .expect_err("the broker took the seek");
+
+        let mut seen = drain_quiet(&mut stream).await;
+        seen.sort_unstable();
+        assert_eq!(seen, (1..FITS).collect::<Vec<_>>(), "round {round}");
+    }))
+    .await;
 }
 
 /// On an exclusive subscription the consumer is closed before the seek is sent, so a refused

@@ -16,7 +16,7 @@ use futures::{FutureExt, StreamExt};
 use pulsar::consumer::{Consumer, DeadLetterPolicy, Message};
 use pulsar::error::ConnectionError;
 use pulsar::proto::{MessageIdData, ServerError};
-use pulsar::{Pulsar, SubType, TokioExecutor};
+use pulsar::{ConsumerOptions, Pulsar, SubType, TokioExecutor};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, warn};
 
@@ -41,6 +41,11 @@ const CLOSE_TRIES: u32 = 10;
 /// holds, which makes room for the engine to answer.
 const DRAIN: u32 = 2048;
 
+/// The priority of the consumer a seek is sent from; the delivering one has the server's highest,
+/// zero. A failover subscription would otherwise make the sender its active consumer half of the
+/// time, and deliver everything unacknowledged again once it leaves.
+const LAST_PRIORITY: i32 = i32::MAX;
+
 /// Opens the consumer a descriptor declares, or, for `seek_topics`, the one a seek is sent from.
 async fn open_as(
     client: &Pulsar<TokioExecutor>,
@@ -59,7 +64,13 @@ async fn open_as(
     if let Some(topics) = seek_topics {
         // One permit at a time: the engine answers the request for its connection, which the
         // seek makes first, long before its receive queue can fill.
-        builder = builder.with_topics(topics).with_batch_size(1);
+        builder = builder
+            .with_topics(topics)
+            .with_batch_size(1)
+            .with_options(ConsumerOptions {
+                priority_level: Some(LAST_PRIORITY),
+                ..ConsumerOptions::default()
+            });
     } else {
         match &descriptor.topics {
             Topics::List(topics) => builder = builder.with_topics(topics),
