@@ -244,6 +244,10 @@ impl PulsarSubscriber {
 /// nothing. The error can come after the server has moved the cursor: what was queued is still
 /// handed out, the replay follows, and a handler can see a message twice.
 ///
+/// After a seek that succeeds, a handler can get a batch of the replay out of place, and then the
+/// replay in order. The messages of that batch come again in it, except those the server already
+/// has an acknowledgement for. Nothing is lost.
+///
 /// A seek attaches a second consumer to the subscription for as long as it takes, so a limit the
 /// server puts on consumers per subscription has to leave room for one. The delivering consumer is
 /// closed and opened anew by every seek that succeeds. On an
