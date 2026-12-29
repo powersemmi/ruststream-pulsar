@@ -3,14 +3,15 @@
 //! The subject is the driver task between the client's consumer and the handlers, so these drive
 //! the subscriber's stream the way a single worker does: it is not polled while a handler runs.
 
+use std::collections::BTreeSet;
 use std::pin::pin;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use ruststream::testing::InProcess;
 use ruststream::{
-    ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, Seekable, Seeker,
-    Settle, Subscriber,
+    ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Positioned, Publisher, Seekable,
+    Seeker, Settle, Subscriber,
 };
 use ruststream_pulsar::{
     ConnectedPulsarBroker, PulsarBroker, PulsarError, PulsarMessage, PulsarPosition,
@@ -87,6 +88,35 @@ pub(crate) async fn drain_quiet(
         message.ack().await.expect("ack succeeds");
     }
     seen
+}
+
+/// The most messages the server reads for a consumer at a time.
+const SERVER_BATCH: usize = 100;
+
+/// What a subscription hands out after a successful seek back is the replay in order, and nothing
+/// of it is lost. One batch of it may come first: the server can still be reading that for the
+/// client's old consumer, which reconnects after the seek, when the new one takes over, and then
+/// it hands the new one the batch and starts the replay over. The replay leaves out what was
+/// acknowledged from the batch by the time the server reads it.
+fn assert_replayed(seen: &[usize], replay: std::ops::Range<usize>) {
+    let start = seen
+        .windows(2)
+        .rposition(|pair| pair[0] >= pair[1])
+        .map_or(0, |at| at + 1);
+    let early = &seen[..start];
+    assert!(
+        early.len() <= SERVER_BATCH && early.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+        "more than a batch came before the replay of {replay:?}: {seen:?}"
+    );
+    let came: BTreeSet<_> = seen.iter().copied().collect();
+    let expected: BTreeSet<_> = replay.clone().collect();
+    let lost: Vec<_> = expected.difference(&came).collect();
+    assert!(lost.is_empty(), "{lost:?} of {replay:?} never came");
+    let foreign: Vec<_> = came.difference(&expected).collect();
+    assert!(
+        foreign.is_empty(),
+        "{foreign:?} came from outside {replay:?}"
+    );
 }
 
 /// Waits until the broker has handed the consumer everything it is going to: the counter stops.
@@ -454,10 +484,11 @@ async fn a_seek_discards_what_the_client_had_prefetched() {
     assert_eq!(number(&next(&mut stream).await), 500);
 }
 
-/// The client's old consumer reconnects after the seek and may take a part of the replay before it
-/// is dropped; what it took comes back to the new one.
+/// Messages 0 to 9 are given back, so the client holds them again when the subscription seeks to
+/// message 100. They are not a part of the replay, so one that is handed out after the seek comes
+/// from the old position; a message further on would look like a batch of the replay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_seek_back_replays_every_message_once() {
+async fn a_seek_back_replays_every_message_in_order() {
     let Some(url) = test_url() else { return };
     let broker = connect(&url).await;
     for round in 0..3 {
@@ -468,21 +499,40 @@ async fn a_seek_back_replays_every_message_once() {
             .await
             .expect("subscription opens");
         let seeker = subscriber.seeker();
-        publish_numbered(&broker, &topic, 0..900).await;
-        dispatch_settles(&topic, &subscription).await;
+        publish_numbered(&broker, &topic, 0..500).await;
         let mut stream = pin!(subscriber.stream());
-        for _ in 0..400 {
-            next(&mut stream).await.ack().await.expect("ack");
+        let mut given_back = Vec::new();
+        let mut target = None;
+        for _ in 0..500 {
+            let message = next(&mut stream).await;
+            match number(&message) {
+                0..10 => given_back.push(message),
+                n => {
+                    if n == 100 {
+                        target = Some(message.position());
+                    }
+                    message.ack().await.expect("ack");
+                }
+            }
         }
+        for message in given_back {
+            message.nack(true).await.expect("nack");
+        }
+        dispatch_settles(&topic, &subscription).await;
+        // Behind them, a backlog the client has not handed out either.
+        publish_numbered(&broker, &topic, 500..900).await;
+        let dispatched = dispatch_settles(&topic, &subscription).await;
+        assert_eq!(
+            dispatched, 910,
+            "the client does not hold what was given back"
+        );
 
-        timeout(BOUND, seeker.seek(PulsarPosition::earliest()))
+        timeout(BOUND, seeker.seek(target.expect("message 100 came")))
             .await
             .expect("seek resolves")
             .expect("seek succeeds");
 
-        let mut seen = drain_quiet(&mut stream).await;
-        seen.sort_unstable();
-        assert_eq!(seen, (0..900).collect::<Vec<_>>());
+        assert_replayed(&drain_quiet(&mut stream).await, 100..900);
     }
 }
 
@@ -848,11 +898,11 @@ enum Settled {
     AckDuring,
 }
 
-/// Holds message 2000 of 2900, seeks back to the start, settles the held message, and counts how
-/// often the replay brings it. It is far enough into the log that the broker has not sent it again
-/// when the settlement reaches it.
-async fn replays_of_a_held_message(settled: Settled, name: &str) -> Option<usize> {
-    let url = test_url()?;
+/// Holds message 2000 of 2900, seeks back to the start, settles the held message, and expects the
+/// whole replay: the settlement neither takes the message out of it nor adds a copy. It is far
+/// enough into the log that the broker has not sent it again when the settlement reaches it.
+async fn replays_over_a_held_message(settled: Settled, name: &str) {
+    let Some(url) = test_url() else { return };
     let broker = connect(&url).await;
     let topic = unique(name);
     let mut subscriber = broker
@@ -903,43 +953,32 @@ async fn replays_of_a_held_message(settled: Settled, name: &str) -> Option<usize
     if matches!(settled, Settled::DelayedNack) {
         sleep(Duration::from_secs(3)).await;
     }
-    let seen = drain_quiet(&mut stream).await;
-    Some(seen.iter().filter(|&&n| n == 2000).count())
+    assert_replayed(&drain_quiet(&mut stream).await, 0..2900);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seek_back_replays_a_held_message() {
-    if let Some(replays) = replays_of_a_held_message(Settled::Not, "p2-held").await {
-        assert_eq!(replays, 1);
-    }
+    replays_over_a_held_message(Settled::Not, "p2-held").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ack_across_a_seek_back_leaves_the_message_in_the_replay() {
-    if let Some(replays) = replays_of_a_held_message(Settled::Ack, "p2-ack").await {
-        assert_eq!(replays, 1);
-    }
+    replays_over_a_held_message(Settled::Ack, "p2-ack").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ack_during_a_seek_back_leaves_the_message_in_the_replay() {
-    if let Some(replays) = replays_of_a_held_message(Settled::AckDuring, "p2-during").await {
-        assert_eq!(replays, 1);
-    }
+    replays_over_a_held_message(Settled::AckDuring, "p2-during").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delayed_nack_across_a_seek_back_leaves_one_replay() {
-    if let Some(replays) = replays_of_a_held_message(Settled::DelayedNack, "p2-delayed").await {
-        assert_eq!(replays, 1);
-    }
+    replays_over_a_held_message(Settled::DelayedNack, "p2-delayed").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_nack_across_a_seek_back_leaves_the_message_in_the_replay() {
-    if let Some(replays) = replays_of_a_held_message(Settled::Nack, "p2-nack").await {
-        assert_eq!(replays, 1);
-    }
+    replays_over_a_held_message(Settled::Nack, "p2-nack").await;
 }
 
 /// Puts on `topic` a message the proxy breaks on its way to the consumer, which then fails to
@@ -1130,7 +1169,7 @@ mod service {
     use tokio::sync::{Semaphore, mpsc};
     use tokio::time::{Instant, sleep, timeout};
 
-    use super::{BOUND, OVERFLOW, QUIET, dispatch_settles, publish_numbered};
+    use super::{BOUND, OVERFLOW, QUIET, assert_replayed, dispatch_settles, publish_numbered};
     use crate::live::proxy::FaultProxy;
     use crate::live::{connect, test_url, unique};
 
@@ -1455,11 +1494,14 @@ mod service {
         let publisher = connect(&url).await;
         publish_numbered(&publisher, &unique("p2-app"), 0..2900).await;
 
-        let mut given = 0;
+        let mut seen = Vec::new();
         while let Ok(Some(n)) = timeout(QUIET, deliveries.recv()).await {
-            given += usize::from(n == 2000);
+            seen.push(n);
         }
         running.shutdown().await.expect("the service stops");
-        assert_eq!(given, 2);
+        // The handler seeks on message 2000: what follows it is the replay.
+        let replayed = seen.split_off(2001);
+        assert_eq!(seen, (0..=2000).collect::<Vec<_>>());
+        assert_replayed(&replayed, 0..2900);
     }
 }

@@ -12,11 +12,14 @@ import TabItem from '@theme/TabItem';
 A handler moves its whole subscription through the [`SeekHandle`](api:ruststream_pulsar::SeekHandle) key; queued deliveries are dropped and replay starts at the target.
 
 `Ctx<SeekHandle>` binds a [`PulsarSeeker`](api:ruststream_pulsar::PulsarSeeker) for the subscription the delivery came from.
-Its `seek(position)` takes a [`PulsarPosition`](./index.md), and the next delivery comes from there.
+Its `seek(position)` takes a [`PulsarPosition`](./index.md), and the subscription reads on from there.
 The seek moves the subscription, not one consumer: every topic and every partition it reads, and every consumer that shares it.
 Deliveries already queued when the seek lands are dropped, so the handler never sees them.
 While a seek is under way the subscription hands nothing out, and a seek that returns an error drops nothing.
 The error can come after the server has moved the cursor: what was queued is still handed out, the replay follows, and a handler can see a message twice.
+After a seek that succeeds, a handler can get a batch of the replay out of place, and then the replay in order.
+The messages of that batch come again in it, except those the server already has an acknowledgement for.
+Nothing is lost.
 A delivery read before a successful seek is no longer settled: its `ack`, `nack` or delayed retry answers `Ok` and sends nothing.
 So a handler that seeks to before its own message is given it again, whatever it returns.
 Another instance on a shared subscription acknowledges what it holds as usual, and the seek cannot stop it.
