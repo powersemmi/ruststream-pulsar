@@ -124,7 +124,7 @@ docker compose exec pulsar bin/pulsar-admin namespaces set-retention public/defa
 </TabItem>
 </Tabs>
 
-`service` 在传给它的 Broker 上构建应用，所以测试可以在应用启动之前从这个 Broker 取得一个发布者。
+`service` 用传给它的 Broker 和客户端构建应用，所以测试可以在应用启动之前从这个 Broker 取得一个发布者。
 
 ## 测试定位 {/* #testing-a-seek */}
 

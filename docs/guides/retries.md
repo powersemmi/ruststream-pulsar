@@ -101,7 +101,7 @@ The client adds two properties: `REAL_TOPIC`, the topic the refund came from, an
 
 ## Testing the delay
 
-The tests in the example file run the app [in process](../components/testing/index.md) with `TestApp::with_state`, which hands the handlers a processor that fails on purpose.
+The tests in the example file run the app [in process](../components/testing/index.md) and pass `service` a processor that fails on purpose.
 The delay test starts on a paused clock, so `tb.advance(BACKOFF)` lets the 30 seconds pass at once.
 The in-process Pulsar counts the deliveries and moves the spent refund to `refunds-dlq` the way the client does.
 [Testing a Pulsar service](testing.md) covers the harness.

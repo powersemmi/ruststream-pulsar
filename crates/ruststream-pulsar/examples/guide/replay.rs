@@ -98,15 +98,16 @@ async fn index(
 // --8<-- [end:seek]
 
 // --8<-- [start:app]
-fn service(broker: PulsarBroker) -> impl App<State = Clients> {
+fn service(broker: PulsarBroker, clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("search", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(broker, |b| b.include(project).include(index))
 }
 
 #[ruststream::app]
 fn app() -> impl App<State = Clients> {
-    service(PulsarBroker::new("pulsar://localhost:6650"))
+    let broker = PulsarBroker::new("pulsar://localhost:6650");
+    service(broker, Clients::default())
 }
 // --8<-- [end:app]
 
@@ -118,7 +119,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_pulsar::prelude::*;
 
-    use super::{Clients, Entry, Order, Search, service};
+    use super::{Clients, Entry, Order, Search, app, service};
 
     fn search_lost_at(order: u64) -> Clients {
         Clients {
@@ -133,7 +134,7 @@ mod tests {
         let broker = PulsarBroker::new("pulsar://localhost:6650");
         // Taken before the app is built, so the whole run is queued before the first delivery.
         let ingress = broker.publisher();
-        let tb = TestApp::with_state(service(broker), |_| search_lost_at(2)).await?;
+        let tb = TestApp::start(service(broker, search_lost_at(2))).await?;
 
         for id in 1..=3 {
             ingress.message(&Order { id }).publish().await?;
@@ -158,8 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_entry_updates_the_balances() -> Result<(), Box<dyn Error>> {
-        let broker = PulsarBroker::new("pulsar://localhost:6650");
-        let tb = TestApp::with_state(service(broker), |_| Clients::default()).await?;
+        let tb = TestApp::start(app()).await?;
 
         let entry = Entry {
             account: "acct-7".to_owned(),
