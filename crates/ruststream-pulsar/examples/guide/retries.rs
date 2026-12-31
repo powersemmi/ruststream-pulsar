@@ -102,10 +102,9 @@ async fn review(refund: &Refund) -> HandlerOutcome {
 // --8<-- [end:dead_letters]
 
 // --8<-- [start:app]
-#[ruststream::app]
-fn app() -> impl App<State = Clients> {
+fn service(clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("refunds", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(PulsarBroker::new("pulsar://localhost:6650"), |b| {
             // Five deliveries of one refund, the first included; then the dead-letter topic.
             b.include(process_refund)
@@ -113,6 +112,11 @@ fn app() -> impl App<State = Clients> {
                 .dead_letter("refunds-dlq")
                 .include(review)
         })
+}
+
+#[ruststream::app]
+fn app() -> impl App<State = Clients> {
+    service(Clients::default())
 }
 // --8<-- [end:app]
 
@@ -125,7 +129,7 @@ mod tests {
     use ruststream::testing::{Outcome, TestApp};
     use ruststream_pulsar::prelude::*;
 
-    use super::{BACKOFF, Clients, Processor, Refund, app};
+    use super::{BACKOFF, Clients, Processor, Refund, app, service};
 
     fn with_processor(busy_for: u32, offline: bool) -> Clients {
         Clients {
@@ -147,7 +151,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_processor_gets_the_refund_again_after_the_backoff() -> Result<(), Box<dyn Error>>
     {
-        let tb = TestApp::with_state(app(), |_| with_processor(1, false)).await?;
+        let tb = TestApp::start(service(with_processor(1, false))).await?;
 
         tb.broker::<PulsarBroker>()
             .message(&refund(1, "4111"))
@@ -173,7 +177,7 @@ mod tests {
     #[tokio::test]
     async fn a_refund_that_keeps_failing_moves_to_the_dead_letter_topic()
     -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, true)).await?;
+        let tb = TestApp::start(service(with_processor(0, true))).await?;
 
         tb.broker::<PulsarBroker>()
             .message(&refund(2, "4111"))
@@ -197,7 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_declined_refund_is_dropped_and_goes_nowhere() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| with_processor(0, false)).await?;
+        let tb = TestApp::start(app()).await?;
 
         tb.broker::<PulsarBroker>()
             .message(&refund(3, ""))

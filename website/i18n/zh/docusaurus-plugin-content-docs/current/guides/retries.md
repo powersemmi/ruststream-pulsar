@@ -102,7 +102,7 @@ Broker 只在 `Shared` 或 `KeyShared` [订阅](../components/subscriptions/subs
 
 ## 测试延迟 {/* #testing-the-delay */}
 
-示例文件中的测试用 `TestApp::with_state` [在进程内](../components/testing/index.md)运行应用，它交给处理器一个故意失败的处理商客户端。
+示例文件中的测试[在进程内](../components/testing/index.md)运行应用，并把一个故意失败的处理商客户端传给 `service`。
 延迟测试在暂停的时钟上启动，所以 `tb.advance(BACKOFF)` 让 30 秒瞬间过去。
 进程内 Pulsar 统计投递次数，并像客户端那样把用完次数的退款移到 `refunds-dlq`。
 [测试 Pulsar 服务](testing.md)讲解了测试工具。

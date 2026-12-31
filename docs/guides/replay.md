@@ -122,7 +122,7 @@ A non-persistent topic keeps nothing, so a seek there replays nothing.
 </TabItem>
 </Tabs>
 
-`service` builds the app on the broker it is given, so a test can take a publisher off that broker before the app starts.
+`service` builds the app on the broker and the clients it is given, so a test can take a publisher off that broker before the app starts.
 
 ## Testing a seek
 

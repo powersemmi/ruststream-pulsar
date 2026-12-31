@@ -117,14 +117,18 @@ async fn record_counts(counts: &[Count], State(stock): State<Arc<Stock>>) -> Han
 // --8<-- [end:counts]
 
 // --8<-- [start:app]
-#[ruststream::app]
-fn app() -> impl App<State = Clients> {
+fn service(clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("inventory", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(PulsarBroker::new("pulsar://localhost:6650"), |b| {
             b.include(reserve)
                 .include(record_counts.batch(nonzero!(64)))
         })
+}
+
+#[ruststream::app]
+fn app() -> impl App<State = Clients> {
+    service(Clients::default())
 }
 // --8<-- [end:app]
 
@@ -138,7 +142,7 @@ mod tests {
     use ruststream_pulsar::prelude::*;
     use serde::Serialize;
 
-    use super::{Clients, Reservation, Stock, app};
+    use super::{Clients, Reservation, Stock, app, service};
 
     #[derive(Serialize, Outgoing)]
     #[outgoing(name = "reservations")]
@@ -170,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unanswered_reservation_comes_back() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| clients(&stock_unavailable_for(1))).await?;
+        let tb = TestApp::start(service(clients(&stock_unavailable_for(1)))).await?;
 
         tb.broker::<PulsarBroker>()
             .message(&Reserve {
@@ -191,7 +195,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_sku_is_dropped() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::with_state(app(), |_| clients(&stock_unavailable_for(0))).await?;
+        let tb = TestApp::start(app()).await?;
 
         tb.broker::<PulsarBroker>()
             .message(&Reserve {
@@ -218,7 +222,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn counts_that_arrive_together_are_recorded_in_one_call() -> Result<(), Box<dyn Error>> {
         let stock = stock_unavailable_for(0);
-        let tb = TestApp::with_state(app(), |_| clients(&stock)).await?;
+        let tb = TestApp::start(service(clients(&stock))).await?;
 
         let counts = [
             Counted {
