@@ -374,6 +374,8 @@ impl Subscriber for PulsarSubscriber {
     type Message = PulsarMessage;
     type Error = PulsarError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<PulsarMessage, PulsarError>> + Send + '_ {
         self.inner.stream()
     }

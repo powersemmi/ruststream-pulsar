@@ -337,6 +337,7 @@ where
 /// Part of every setup, never of a measured region: it runs on a thread of its own, with a runtime
 /// and a connection of its own, while the service's runtime is not running, so the deliveries are
 /// on the broker before the body drains them and the service takes none of them early.
+#[allow(deprecated)] // The fill publishes through `Publisher::publish`, outside the measurement.
 fn fill(count: usize) {
     let url = url();
     let topic = topic();

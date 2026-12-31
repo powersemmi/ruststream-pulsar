@@ -428,6 +428,7 @@ async fn publish_raw(client: &Pulsar<TokioExecutor>, topic: &str, messages: usiz
 ///
 /// A publish resolves once the broker has receipted it, so the window keeps as many messages in
 /// flight here as the raw feed keeps outstanding receipts.
+#[allow(deprecated)] // The adapter loop publishes through `Publisher::publish`.
 async fn publish_through_crate(
     publisher: &PulsarPublisher,
     topic: &str,
