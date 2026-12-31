@@ -818,6 +818,7 @@ impl ConnectedPulsarBroker {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // The tests publish through `Publisher::publish`, the trait method itself.
 mod tests {
     #[cfg(feature = "testing")]
     use ruststream::Publisher;
